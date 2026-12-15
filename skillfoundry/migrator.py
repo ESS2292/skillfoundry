@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -125,7 +126,10 @@ def migrate_to_vault(
                 if child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
                     child.unlink()
                 elif child.is_dir():
-                    shutil.rmtree(child, onexc=_handle_readonly)
+                    if sys.version_info >= (3, 12):
+                        shutil.rmtree(child, onexc=_handle_readonly)
+                    else:
+                        shutil.rmtree(child, onerror=_handle_readonly)
                 else:
                     child.unlink()
 

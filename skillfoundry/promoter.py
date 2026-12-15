@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -928,8 +929,10 @@ def purge_garbage_skills(
             continue
         if folder.is_symlink() or (hasattr(folder, "is_junction") and folder.is_junction()):
             folder.unlink()
-        else:
+        elif sys.version_info >= (3, 12):
             shutil.rmtree(folder, onexc=_handle_readonly)
+        else:
+            shutil.rmtree(folder, onerror=_handle_readonly)
         deleted.append(t["skill"])
 
     # 2. Commit deletion in Vault git history
