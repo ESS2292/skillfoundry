@@ -604,6 +604,22 @@ def _benchmark_optimization_and_regressions(db: FoundryDB, cfg: FoundryConfig, v
     return opt_metrics, reg_summary
 
 
+# Frozen baseline from the published synthetic v0.3.0 run. Keep timing out
+# of this correctness gate because CI runner speed varies.
+ROUTING_BASELINE = {"direct": 12, "multi": 6, "abstain": 6, "ambiguous": 3, "constrained": 3}
+
+
+def routing_gate(report: Dict[str, Any]) -> List[str]:
+    errors = []
+    for kind, minimum in ROUTING_BASELINE.items():
+        actual = report["correct_by_kind"].get(kind, 0)
+        if actual < minimum:
+            errors.append(f"{kind}: {actual} correct, expected at least {minimum}")
+    if report["constrained_unsafe_activations"]:
+        errors.append("constrained requests activated a skill")
+    return errors
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--offline-only", action="store_true", help="Skip live local Ollama check even if running")
@@ -681,7 +697,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         opt_metrics, reg_summary = _benchmark_optimization_and_regressions(offline_db, offline_cfg, vault)
         mem_end = get_process_memory_mb()
 
+        routing_errors = routing_gate(offline_tier)
         report = {
+            "routing_gate": {"passed": not routing_errors, "errors": routing_errors},
             "skillfoundry_version": __version__,
             "environment": {
                 "python": sys.version.split()[0],
@@ -705,7 +723,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.output.write_text(rendered + "\n", encoding="utf-8")
         print(rendered)
 
-        if not reg_summary["all_passed"] or rep_off.indexed_total != 24:
+        if routing_errors:
+            print("Offline routing regression: " + "; ".join(routing_errors), file=sys.stderr)
+        if routing_errors or not reg_summary["all_passed"] or rep_off.indexed_total != 24:
             return 1
     return 0
 

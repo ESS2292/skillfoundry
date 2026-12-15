@@ -472,6 +472,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="Initialize ~/.skillfoundry home, git vault, and config.json")
 
+    starter = sub.add_parser("starter", help="Export version-matched client templates and sample skills")
+    starter.add_argument("directory", type=Path, help="New output directory (never overwrites an existing one)")
+
     p_re = sub.add_parser("reindex", help="Scan skill roots and embed changed SKILL.md files")
     p_re.add_argument("--force", action="store_true")
     p_re.add_argument("--json", action="store_true")
@@ -614,6 +617,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "starter":
+        from skillfoundry.starter import export_starter
+
+        try:
+            exported = export_starter(args.directory)
+        except FileExistsError:
+            parser.error(f"starter destination already exists: {args.directory}")
+        except OSError as exc:
+            parser.error(f"unable to export starter files: {exc}")
+        print(f"Exported {len(exported)} starter files to {args.directory}")
+        return 0
     cfg = FoundryConfig.load(Path(args.config) if args.config else None)
     dispatch = {
         "init": _cmd_init,

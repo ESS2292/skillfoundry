@@ -61,6 +61,12 @@ python -m pip install "https://github.com/ESS2292/skillfoundry/releases/download
 skillfoundry --help
 ```
 
+Wheels built from current source also provide `skillfoundry starter ./skillfoundry-starter`
+to export version-matched client templates, the entry `SKILL.md`, and synthetic
+sample skills. It requires a new destination directory and does not change your
+client configuration or vault. The existing v0.3.0 wheel predates this command;
+use `plugin/configs/` and `plugin/skills/` from its source tag.
+
 For contributors, benchmarks and the synthetic demo, use a source checkout instead:
 
 ```bash
@@ -104,6 +110,9 @@ skillfoundry quality
 
 ## Connecting MCP Clients
 
+See [client verification](docs/CLIENT-VERIFICATION.md) for the installed-wheel
+stdio smoke test and the distinction between template and native-client checks.
+
 Template configurations are provided in [`plugin/configs/`](plugin/configs/) for Claude Code, Codex, Cursor, Antigravity, Grok Build, Kerr, Kiro, GitHub Copilot, and OpenCode.
 
 Example `mcp.json` entry (replace `"python"` with the full path to `.venv/bin/python` or `.venv\\Scripts\\python.exe` if installed in a virtual environment):
@@ -135,12 +144,12 @@ Install the front-door agent skill from [`plugin/skills/skillfoundry/SKILL.md`](
 - **Lifecycle, Quarantine & Evolution (v2):** `foundry_resolve`, `foundry_compose`, `foundry_discover`, `foundry_inspect`, `foundry_acquire`, `foundry_validate`, `foundry_create`, `foundry_extract`, `foundry_evolve`, `foundry_rollback`
 - **Opt-In Schema-Validated Registry & Progressive Planner (v3):** `foundry_plan_v3`, `foundry_read_v3`, `foundry_report_v3`, `foundry_evaluate_v3`, `foundry_metrics_v3`, `foundry_status_v3` *(enable via `"v3": {"enabled": true, "mode": "active"}` in `~/.skillfoundry/config.json` after running `skillfoundry migrate-v3`)*
 
-### 27 CLI Commands
+### CLI Commands
 ```text
-skillfoundry init | reindex | find | resolve | compose | discover | inspect | acquire
+skillfoundry starter | init | reindex | find | resolve | compose | discover | inspect | acquire
 skillfoundry create | validate | extract | audit | quality | cull | archive | restore
 skillfoundry tune-triggers | sleep | review | adopt | rollback
-skillfoundry install-schedule | uninstall-schedule
+skillfoundry install-schedule | unschedule
 skillfoundry migrate | migrate-v3 | metrics-v3 | status-v3
 ```
 
@@ -154,7 +163,13 @@ SkillFoundry includes a self-contained, zero-private-data benchmark suite in [`b
 python -m benchmarks.run_benchmarks --output benchmarks/latest_results.json
 ```
 
-In addition, on a larger 500-task blind evaluation (`300 dev + 200 frozen holdout` across a 673-skill catalog on Windows 11 / 16 GB RAM / AMD RX 580):
+The public command runs **30 synthetic tasks**. CI checks each routing category
+against the v0.3.0 synthetic baseline and keeps a result artifact for each
+platform/Python combination.
+
+The following figures come from a separate **maintainer-reported evaluation**.
+Its corpus and raw results are not part of this repository, so the public
+benchmark does not reproduce them. On that 500-task evaluation (`300 dev + 200 frozen holdout` across a 673-skill catalog on Windows 11 / 16 GB RAM / AMD RX 580):
 - **500-Task Combined Routing Accuracy:** Improved from `16.80%` (`84/500`, v2 offline FTS5) and `30.20%` (`151/500`, v2 hybrid) to **`58.40%` (`292/500`, v3 hybrid — `3.48x` over v2 FTS5, `1.93x` over v2 hybrid)** with zero LLM judge calls.
 - **Multi-Skill Ordered Composition:** Improved from `0.00%` (`0/100`) in v2 to **`31.00%` (`31/100`)** exact ordered multi-skill sequences (`32.50%` on frozen holdout).
 - **Constraint & Tool-Denial Safety:** Reduced unsafe activations on constrained tasks from `50/50` (v2 FTS5) / `46/50` (v2 hybrid) to **`0/50` (`100%` blocked safely)**.

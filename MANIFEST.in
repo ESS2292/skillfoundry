@@ -1,0 +1,3 @@
+include plugin/skills/skillfoundry/SKILL.md
+recursive-include plugin/configs *.json *.toml
+recursive-include examples/skills SKILL.md

@@ -19,3 +19,17 @@ python -m benchmarks.run_benchmarks
 # Force offline-only mode (used in GitHub Actions CI)
 python -m benchmarks.run_benchmarks --offline-only
 ```
+
+## Correctness gate and larger evaluations
+
+The offline suite fails if any routing category drops below its published
+v0.3.0 count, a constrained request activates a skill, any required regression
+probe fails, or the synthetic catalog fails to index. CI saves the JSON report
+per platform and commit. Timing and memory are descriptive, not gates.
+
+The published 30-task suite is not the separately reported 500-task Windows
+study. A reproducible report of a larger study should include a distributable
+or sanitized corpus with provenance, dev/holdout split IDs and hashes, a pinned
+catalog and commit, the command and model/backend versions, raw per-task outcomes,
+and separate holdout metrics. If assets cannot be shared, report a public
+substitute as a new benchmark, not as a reproduction of the original.

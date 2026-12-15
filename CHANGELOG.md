@@ -4,6 +4,16 @@ All notable changes to SkillFoundry are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+- Bundle the canonical entry skill, client templates, and synthetic skills in
+  built wheels. Export them with `skillfoundry starter DIRECTORY` without
+  editing any client or vault.
+- Gate offline routing accuracy by category, save per-job JSON in CI, and smoke
+  test the built wheel over MCP stdio.
+- Separate public synthetic results from the maintainer-reported larger study
+  and document the limits of client verification.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
