@@ -4,7 +4,7 @@ All notable changes to SkillFoundry are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-15
 
 - Bundle the canonical entry skill, client templates, and synthetic skills in
   built wheels. Export them with `skillfoundry starter DIRECTORY` without
