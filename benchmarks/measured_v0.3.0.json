@@ -1,0 +1,113 @@
+{
+  "skillfoundry_version": "0.3.0",
+  "environment": {
+    "python": "3.13.17",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64"
+  },
+  "memory_mb": {
+    "before": {
+      "rss_mb": 56.31,
+      "peak_rss_mb": 56.32
+    },
+    "after": {
+      "rss_mb": 91.73,
+      "peak_rss_mb": 91.73
+    }
+  },
+  "offline_fallback_reliability": {
+    "ollama_host_tested": "http://127.0.0.1:1",
+    "indexed_skills_under_outage": 24,
+    "embed_backend_recorded": "fts5_only_fallback",
+    "unhandled_exceptions": 0,
+    "survival_rate": 1.0,
+    "offline_routing_accuracy": 1.0
+  },
+  "routing_and_tokens_offline_fts5": {
+    "profile": "offline_fts5",
+    "cases": 30,
+    "correct": 30,
+    "routing_accuracy": 1.0,
+    "direct_top1_accuracy": 1.0,
+    "direct_top3_recall": 1.0,
+    "multi_skill_ordered_accuracy": 1.0,
+    "abstain_false_activation_rate": 0.0,
+    "ambiguous_clarification_rate": 1.0,
+    "constrained_unsafe_activations": 0,
+    "correct_by_kind": {
+      "direct": 12,
+      "multi": 6,
+      "abstain": 6,
+      "ambiguous": 3,
+      "constrained": 3
+    },
+    "latency_uncached_p50_ms": 36.758,
+    "latency_uncached_p95_ms": 88.778,
+    "latency_cached_p50_ms": 29.57,
+    "latency_cached_p95_ms": 38.326,
+    "tokens": {
+      "catalog_24_skills_tokens": 3736,
+      "naive_full_catalog_30_tasks_tokens": 112080,
+      "routed_full_body_tokens": 4696,
+      "progressive_outline_tokens": 1724,
+      "progressive_single_section_tokens": 3156,
+      "reduction_vs_naive_catalog_pct": 95.81,
+      "progressive_section_reduction_vs_full_body_pct": 32.79
+    }
+  },
+  "routing_and_tokens_local_ollama_hybrid": {
+    "profile": "local_ollama_hybrid",
+    "cases": 30,
+    "correct": 30,
+    "routing_accuracy": 1.0,
+    "direct_top1_accuracy": 1.0,
+    "direct_top3_recall": 1.0,
+    "multi_skill_ordered_accuracy": 1.0,
+    "abstain_false_activation_rate": 0.0,
+    "ambiguous_clarification_rate": 1.0,
+    "constrained_unsafe_activations": 0,
+    "correct_by_kind": {
+      "direct": 12,
+      "multi": 6,
+      "abstain": 6,
+      "ambiguous": 3,
+      "constrained": 3
+    },
+    "latency_uncached_p50_ms": 105.124,
+    "latency_uncached_p95_ms": 226.27,
+    "latency_cached_p50_ms": 32.739,
+    "latency_cached_p95_ms": 44.607,
+    "tokens": {
+      "catalog_24_skills_tokens": 3736,
+      "naive_full_catalog_30_tasks_tokens": 112080,
+      "routed_full_body_tokens": 4696,
+      "progressive_outline_tokens": 1724,
+      "progressive_single_section_tokens": 3156,
+      "reduction_vs_naive_catalog_pct": 95.81,
+      "progressive_section_reduction_vs_full_body_pct": 32.79
+    }
+  },
+  "optimization_effectiveness": {
+    "contrastive_trigger_margin_before": 0.085,
+    "contrastive_trigger_margin_after": 0.172,
+    "contrastive_margin_gain": 0.087,
+    "paired_bootstrap_gate_pairs": 36,
+    "paired_bootstrap_mean_gain_100": 13.65,
+    "paired_bootstrap_ci95_lower_100": 13.3167,
+    "paired_bootstrap_eligible_for_manual_adopt": true
+  },
+  "regression_prevention": {
+    "probes_total": 7,
+    "probes_passed": 7,
+    "all_passed": true,
+    "details": {
+      "F01_judge_rejection_honored": true,
+      "F05_empty_behavioral_grade_fails_closed": true,
+      "F07_synthetic_evidence_excluded_from_release": true,
+      "F08_ambiguous_run_blocked": true,
+      "F10_exact_digest_rollback_restored": true,
+      "F09_uncheckpointed_deletion_prevented": true,
+      "U19_immutable_governance_protected": true
+    }
+  }
+}

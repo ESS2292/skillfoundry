@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skillfoundry"
+version = "0.3.0"
+description = "Local-first skill intelligence, multi-skill composition, supply-chain trust, and validation-gated SkillOpt evolution engine for AI coding agents."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Emilio Straubel" },
+]
+keywords = [
+    "ai-agents",
+    "mcp",
+    "model-context-protocol",
+    "skills",
+    "retrieval",
+    "ollama",
+    "sqlite-fts5",
+    "skillopt",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "fastmcp>=2.0",
+    "httpx>=0.27.0",
+    "jsonschema>=4.20.0",
+    "numpy>=1.24.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0",
+    "skillopt>=0.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2.0",
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ESS2292/skillfoundry"
+Repository = "https://github.com/ESS2292/skillfoundry"
+Issues = "https://github.com/ESS2292/skillfoundry/issues"
+Changelog = "https://github.com/ESS2292/skillfoundry/blob/main/CHANGELOG.md"
+Security = "https://github.com/ESS2292/skillfoundry/blob/main/SECURITY.md"
+
+[project.scripts]
+skillfoundry = "skillfoundry.cli:main"
+skillfoundry-mcp = "skillfoundry.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["skillfoundry", "skillfoundry.*"]
+
+[tool.setuptools.package-data]
+"skillfoundry.v3" = ["contracts/*.json", "sql/*.sql"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

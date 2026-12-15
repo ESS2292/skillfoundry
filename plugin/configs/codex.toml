@@ -1,0 +1,9 @@
+# Add to ~/.codex/config.toml (replace "python" with your virtualenv python path if installed in an isolated venv)
+[mcp_servers.skillfoundry]
+command = "python"
+args = ["-m", "skillfoundry.mcp_server"]
+
+[mcp_servers.skillfoundry.env]
+OLLAMA_HOST = "http://127.0.0.1:11434"
+SKILLFOUNDRY_EMBED_MODEL = "nomic-embed-text"
+SKILLFOUNDRY_JUDGE_MODEL = "gemma4:e2b"

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private Security Vulnerability Report
+    url: https://github.com/ESS2292/skillfoundry/security/advisories/new
+    about: Report path-containment, quarantine, redaction, or prompt-injection vulnerabilities privately per SECURITY.md.

@@ -1,0 +1,43 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Packaging outputs
+dist/
+build/
+
+# Private SkillFoundry runtime state, databases, vaults & backups (NEVER commit)
+.skillfoundry/
+.operations/
+vault/
+staging/
+quarantine/
+backups/
+pre-archive/
+pinned/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.blob
+
+# Environment secrets & local overrides
+.env
+.env.*
+!.env.example
+config.local.json
+
+# Internal handoffs & scratch exports
+*.pdf
+*.zip

@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "skillfoundry": {
+      "command": "python",
+      "args": ["-m", "skillfoundry.mcp_server"],
+      "env": {
+        "OLLAMA_HOST": "http://127.0.0.1:11434",
+        "SKILLFOUNDRY_EMBED_MODEL": "nomic-embed-text",
+        "SKILLFOUNDRY_JUDGE_MODEL": "gemma4:e2b"
+      },
+      "disabled": false,
+      "autoApprove": [
+        "foundry_find",
+        "foundry_get",
+        "foundry_brainstorm",
+        "foundry_report",
+        "foundry_stats"
+      ]
+    }
+  }
+}

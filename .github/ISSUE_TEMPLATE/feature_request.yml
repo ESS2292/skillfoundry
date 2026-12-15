@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose an enhancement to SkillFoundry retrieval, composition, adapters, or governance
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow gap or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired CLI/MCP behavior, safety boundaries, and backward-compatibility impact.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: How Should Success Be Measured?
+      description: What deterministic test or benchmark metric would prove this improvement helps without regressions?
+    validations:
+      required: false

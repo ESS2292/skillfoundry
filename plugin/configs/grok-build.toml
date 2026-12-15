@@ -1,0 +1,10 @@
+# Add to ~/.grok/config.toml (user-level) or .grok/config.toml (project-level)
+# Or run: grok mcp add skillfoundry -- python -m skillfoundry.mcp_server
+[mcp_servers.skillfoundry]
+command = "python"
+args = ["-m", "skillfoundry.mcp_server"]
+
+[mcp_servers.skillfoundry.env]
+OLLAMA_HOST = "http://127.0.0.1:11434"
+SKILLFOUNDRY_EMBED_MODEL = "nomic-embed-text"
+SKILLFOUNDRY_JUDGE_MODEL = "gemma4:e2b"

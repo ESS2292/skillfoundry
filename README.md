@@ -1,0 +1,161 @@
+# SkillFoundry
+
+**Local-first skill intelligence, multi-skill composition, supply-chain trust, and validation-gated self-improvement for AI coding agents.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![MCP Compatible](https://img.shields.io/badge/MCP-FastMCP%20stdio-00A67E.svg)](skillfoundry/mcp_server.py)
+
+---
+
+## Why SkillFoundry?
+
+Modern AI coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Antigravity, Kiro, OpenCode, Kerr, Grok Build) degrade rapidly when hundreds of `SKILL.md` instruction files are dumped directly into their startup context:
+- **Context bloat & distraction:** Loading dozens or hundreds of skills burns tens of thousands of prompt tokens before a task even starts.
+- **Blind activation:** Simple keyword matchers load irrelevant skills on trivial questions, ignore denied-tool or token-budget constraints, and cannot chain multi-step workflows.
+- **Unverified self-editing:** Allowing agents or optimizers to rewrite live skill files without quarantine, behavioral grading, statistical regression gates, and exact-digest rollback introduces supply-chain risk and silent regressions.
+
+**SkillFoundry** solves all three problems locally with **\$0 mandatory paid API cost**:
+1. **Out-of-Context Vault:** Keeps your full skill library in a Git-versioned Vault (`~/.skillfoundry/vault`) indexed in SQLite WAL + FTS5 + 768-d dense embeddings (`nomic-embed-text`), exposing compact retrieval and progressive section loading over MCP.
+2. **Composable, Constraint-Aware Planning:** Decomposes multi-step tasks, preserves short technical requirements (`UI`, `QA`, `AI`, `C#`), checks prerequisite/conflict graphs, abstains on trivial prompts, clarifies underspecified prompts, and blocks unsafe tool/budget violations.
+3. **Quarantined Supply Chain & Statistically Gated Evolution:** Inspects external and generated packages in quarantine (SPDX license allowlists, SHA-256 file pins, symlink/traversal blocks, prompt-injection linting), evolves skills offline via [Microsoft SkillOpt](https://github.com/microsoft/SkillOpt), and requires paired behavioral benchmarks + manual `adopt` approval with exact SHA-256 rollback.
+
+---
+
+## Key Capabilities
+
+- **Hybrid Retrieval & Expected-Success Ranking:** Combines `nomic-embed-text` cosine similarity and stopword-free FTS5 BM25 with verified historical win rates, model/client profile fit, proportional capability coverage, and token-budget efficiency — with automatic offline FTS5 fallback when Ollama is unavailable.
+- **Multi-Skill Sequence Composition:** Decomposes sequential intents into ordered subtasks (`<= 3` skills), resolves `requires` / `conflicts` / `alternative` graph edges, and verifies input/output handoffs within a shared token budget.
+- **Progressive Context Slicing (72%–87% Token Reduction):** `foundry_read_v3` and `foundry_get` serve `outline` or targeted `section` slices instead of full `SKILL.md` bodies while preserving mandatory rules and verification sections.
+- **Quarantine & Supply-Chain Trust:** Static hazard scanning, SPDX license enforcement, secret/path redaction (`sk-*`, `ghp_*`, JWTs, emails, private IPs, home paths), and per-file SHA-256 verification before staging.
+- **Decision-Pinned Telemetry & Cross-Agent Learning:** Pins outcomes (`worked`, `wrong_match`, `used_and_failed`) to exact `decision_id` and `package_sha`, classifies 7 failure causes, and extracts redacted, deduplicated lessons scoped by workspace permissions.
+- **Crash-Safe Journaling & Exact-Digest Rollback:** Write-ahead operation journals, content-addressed blob backups, byte-verified Git pre-cull snapshots, and SHA-256-verified historical version rollback.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system diagrams, SQLite schema tables, and scoring formulas.
+
+---
+
+## Supported Platforms & Hardware
+
+| Platform | Core Engine, MCP Server, CLI, Vault & Tests | Scheduled Nightly Maintenance (`install-schedule`) |
+| :--- | :---: | :---: |
+| **Windows 10 / 11 (x64)** | Supported & Verified | Supported natively via Windows Task Scheduler (`schtasks` + `plugin/windows/run-sleep.ps1`) |
+| **Linux (x64 / ARM64)** | Supported via CI | Manual `cron` setup via `plugin/posix/run-sleep.sh` (`install-schedule` prints exact `crontab` line) |
+| **macOS 13+ (Apple Silicon / Intel)** | Supported via CI | Manual `cron` / `launchd` setup via `plugin/posix/run-sleep.sh` |
+| **Mobile / Browser / WebAssembly** | Unsupported (requires CPython 3.11+, local filesystem, SQLite FTS5, and `git`) | Unsupported |
+
+**Hardware Profile:** Designed to run comfortably on consumer hardware (**16 GB RAM**, ~102 MB Python RSS, 0 MB idle GPU VRAM with `keep_alive="0"`). Works 100% offline without a GPU in deterministic FTS5 mode, or locally with [Ollama](https://ollama.com/) (`nomic-embed-text`, `gemma4:e2b`, `qwen2.5-coder:7b`).
+
+---
+
+## Quickstart
+
+### 1. Install SkillFoundry
+
+```bash
+git clone https://github.com/ESS2292/skillfoundry.git
+cd skillfoundry
+python -m venv .venv
+
+# Linux / macOS:
+source .venv/bin/activate
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+
+pip install -e ".[dev]"
+```
+
+*(Optional — for dense semantic embeddings, local ambiguity judging, and overnight SkillOpt evolution):*
+```bash
+ollama pull nomic-embed-text
+ollama pull gemma4:e2b
+ollama pull qwen2.5-coder:7b
+```
+
+### 2. Try the Zero-Setup Synthetic Demo
+
+Run the included self-contained walkthrough over `examples/skills/` (uses a disposable temporary directory and requires zero network or Ollama setup):
+
+```bash
+python examples/demo_walkthrough.py
+```
+
+### 3. Initialize Your Local Vault & Index Skills
+
+```bash
+skillfoundry init
+skillfoundry reindex
+skillfoundry find "design additive SQLite migrations with foreign key checks" --no-judge
+skillfoundry quality
+```
+
+---
+
+## Connecting MCP Clients
+
+Template configurations are provided in [`plugin/configs/`](plugin/configs/) for Claude Code, Codex, Cursor, Antigravity, Grok Build, Kerr, Kiro, GitHub Copilot, and OpenCode.
+
+Example `mcp.json` entry (replace `"python"` with the full path to `.venv/bin/python` or `.venv\\Scripts\\python.exe` if installed in a virtual environment):
+
+```json
+{
+  "mcpServers": {
+    "skillfoundry": {
+      "command": "python",
+      "args": ["-m", "skillfoundry.mcp_server"],
+      "env": {
+        "OLLAMA_HOST": "http://127.0.0.1:11434",
+        "SKILLFOUNDRY_EMBED_MODEL": "nomic-embed-text",
+        "SKILLFOUNDRY_JUDGE_MODEL": "gemma4:e2b"
+      }
+    }
+  }
+}
+```
+
+Install the front-door agent skill from [`plugin/skills/skillfoundry/SKILL.md`](plugin/skills/skillfoundry/SKILL.md) into your client's active skills directory so your agent routes non-trivial tasks through SkillFoundry automatically.
+
+---
+
+## MCP Tools & CLI Reference
+
+### 24 MCP Tools
+- **Core Recall & Telemetry (v1):** `foundry_find`, `foundry_get`, `foundry_brainstorm`, `foundry_report`, `foundry_audit`, `foundry_quality`, `foundry_stats`, `foundry_reindex`
+- **Lifecycle, Quarantine & Evolution (v2):** `foundry_resolve`, `foundry_compose`, `foundry_discover`, `foundry_inspect`, `foundry_acquire`, `foundry_validate`, `foundry_create`, `foundry_extract`, `foundry_evolve`, `foundry_rollback`
+- **Opt-In Schema-Validated Registry & Progressive Planner (v3):** `foundry_plan_v3`, `foundry_read_v3`, `foundry_report_v3`, `foundry_evaluate_v3`, `foundry_metrics_v3`, `foundry_status_v3` *(enable via `"v3": {"enabled": true, "mode": "active"}` in `~/.skillfoundry/config.json` after running `skillfoundry migrate-v3`)*
+
+### 27 CLI Commands
+```text
+skillfoundry init | reindex | find | resolve | compose | discover | inspect | acquire
+skillfoundry create | validate | extract | audit | quality | cull | archive | restore
+skillfoundry tune-triggers | sleep | review | adopt | rollback
+skillfoundry install-schedule | uninstall-schedule
+skillfoundry migrate | migrate-v3 | metrics-v3 | status-v3
+```
+
+---
+
+## Reproducible Benchmarks
+
+SkillFoundry includes a self-contained, zero-private-data benchmark suite in [`benchmarks/`](benchmarks/) evaluating retrieval accuracy, multi-skill composition, constraint/abstention handling, progressive token savings, latency, memory consumption, optimization gating, regression prevention, and offline fallback reliability:
+
+```bash
+python -m benchmarks.run_benchmarks --output benchmarks/latest_results.json
+```
+
+In addition, on a larger 500-task blind evaluation (`300 dev + 200 frozen holdout` across a 673-skill catalog on Windows 11 / 16 GB RAM / AMD RX 580):
+- **500-Task Combined Routing Accuracy:** Improved from `16.80%` (`84/500`, v2 offline FTS5) and `30.20%` (`151/500`, v2 hybrid) to **`58.40%` (`292/500`, v3 hybrid — `3.48x` over v2 FTS5, `1.93x` over v2 hybrid)** with zero LLM judge calls.
+- **Multi-Skill Ordered Composition:** Improved from `0.00%` (`0/100`) in v2 to **`31.00%` (`31/100`)** exact ordered multi-skill sequences (`32.50%` on frozen holdout).
+- **Constraint & Tool-Denial Safety:** Reduced unsafe activations on constrained tasks from `50/50` (v2 FTS5) / `46/50` (v2 hybrid) to **`0/50` (`100%` blocked safely)**.
+- **Progressive Context Reduction (`foundry_read_v3`):** **`87.1%`** token reduction in `outline` mode and **`85.0%`** in single-`section` mode (`72.1%` for `outline + 1 target section`).
+- **Latency & Memory:** **`79.1 ms`** median warm cached resolution, **`200–207 ms`** median local hybrid resolution (`nomic-embed-text`), **`~102 MB` RSS**, and **`0 MB`** idle judge VRAM (`keep_alive="0"`).
+
+---
+
+## Governance, Security & License
+
+- **License:** [MIT License](LICENSE) — see [NOTICE](NOTICE) for third-party attributions ([Microsoft SkillOpt](https://github.com/microsoft/SkillOpt) and [The Librarian](https://github.com/aka-kika/the-librarian)).
+- **Security Policy:** [SECURITY.md](SECURITY.md)
+- **Contributing Guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Changelog & Roadmap:** [CHANGELOG.md](CHANGELOG.md) | [ROADMAP.md](ROADMAP.md)

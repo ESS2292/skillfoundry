@@ -1,0 +1,40 @@
+SkillFoundry — Third-Party Notices and Attribution
+Copyright (c) 2026 Emilio Straubel
+
+SkillFoundry is an independent open-source software implementation released
+under the MIT License (see LICENSE).
+
+================================================================================
+1. Architectural Inspiration & Optional Upstream Integrations
+================================================================================
+
+* Microsoft SkillOpt (https://github.com/microsoft/SkillOpt)
+  License: MIT License
+  Copyright (c) Microsoft Corporation.
+  SkillFoundry integrates with the published `skillopt` Python package
+  (`skillopt_sleep`) as its offline reflective optimization backend in
+  `skillfoundry/bridge.py`, while enforcing independent staging, synthetic
+  evidence separation, statistical release gates, and manual adoption.
+
+* The Librarian (https://github.com/aka-kika/the-librarian)
+  License: MIT License
+  Copyright (c) aka-kika.
+  SkillFoundry's compact skill-card indexing and out-of-context vault curation
+  model were architecturally inspired by concepts explored in The Librarian.
+  No source files were copied from The Librarian.
+
+================================================================================
+2. Runtime Python Dependencies (Installed via PyPI)
+================================================================================
+
+All direct runtime dependencies use permissive OSI-approved open-source licenses
+compatible with the MIT License:
+
+* fastmcp (https://github.com/jlowin/fastmcp) — Apache License 2.0
+* mcp (https://github.com/modelcontextprotocol/python-sdk) — MIT License
+* httpx (https://github.com/encode/httpx) — BSD 3-Clause License
+* jsonschema (https://github.com/python-jsonschema/jsonschema) — MIT License
+* numpy (https://github.com/numpy/numpy) — BSD 3-Clause License
+* pydantic (https://github.com/pydantic/pydantic) — MIT License
+* PyYAML (https://github.com/yaml/pyyaml) — MIT License
+* skillopt (https://github.com/microsoft/SkillOpt) — MIT License

@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-benchmark:
+    name: Pytest & Benchmarks (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Configure local Git identity for isolated Vault tests
+        run: |
+          git config --global user.name "SkillFoundry CI"
+          git config --global user.email "ci@example.invalid"
+
+      - name: Verify zero personal paths, databases, or leaked tokens in tracked files
+        shell: python
+        run: |
+          import re, subprocess, sys
+          from pathlib import Path
+          secret_re = re.compile(r"(sk-live-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})")
+          bad_ext = {".db", ".sqlite", ".sqlite3", ".pdf", ".blob"}
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+          for rel in files:
+              p = Path(rel)
+              if p.suffix.lower() in bad_ext:
+                  errors.append(f"Forbidden tracked binary/runtime artifact: {rel}")
+                  continue
+              if not p.is_file():
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if not rel.startswith("tests/") and secret_re.search(txt):
+                  errors.append(f"Potential secret pattern in {rel}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+
+      - name: Run full pytest suite (offline isolated mode)
+        env:
+          OLLAMA_HOST: "http://127.0.0.1:1"
+          PYTHONUTF8: "1"
+        run: python -m pytest -p no:cacheprovider -ra
+
+      - name: Run synthetic example walkthrough
+        env:
+          OLLAMA_HOST: "http://127.0.0.1:1"
+          PYTHONUTF8: "1"
+        run: python examples/demo_walkthrough.py
+
+      - name: Run standalone reproducible benchmark suite
+        env:
+          OLLAMA_HOST: "http://127.0.0.1:1"
+          PYTHONUTF8: "1"
+        run: python -m benchmarks.run_benchmarks --offline-only
+
+      - name: Build sdist and wheel distributions
+        if: matrix.python-version == '3.13'
+        run: python -m build

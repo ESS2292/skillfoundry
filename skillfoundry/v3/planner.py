@@ -1,0 +1,980 @@
+"""Phase C Unified v3 Planner (U01 Decompose + U02 Rank + U03 Graph + U04 Compose + U17 Adaptive Cache & Judge)."""
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from skillfoundry.acquisition import acquire_candidate
+from skillfoundry.config import FoundryConfig
+from skillfoundry.creator import create_skill
+from skillfoundry.db import FoundryDB
+from skillfoundry.discovery import discover_skills
+from skillfoundry.judge import judge_candidates
+from skillfoundry.retrieval import cosine_similarity
+from skillfoundry.v3.decompose import DecomposedTask, SubtaskSpec, decompose_task, extract_capability_tokens
+from skillfoundry.v3.flags import compute_catalog_sha, compute_policy_sha, get_v3_flags
+from skillfoundry.v3.graph import resolve_skill_dependencies
+from skillfoundry.v3.identity import canonical_sha256, parse_markdown_sections, sanitize_identifier
+from skillfoundry.v3.migrate import backfill_v2_registry
+from skillfoundry.v3.ranking import compute_expected_rank_score
+from skillfoundry.v3.reader import select_sections_within_budget
+from skillfoundry.v3.store import V3Store
+
+
+_CATALOG_MEM_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]] = {}
+
+
+def _load_stamped_catalog_and_skills(
+    db: FoundryDB,
+    store: V3Store,
+    cfg: FoundryConfig,
+    ts_ms: int,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Load active v3 catalog, unpacked v2 embeddings, and graph edges with automatic SQLite stamp invalidation."""
+    db_key = str(db.db_path)
+    with db._connect() as conn:
+        s_stamp = conn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0), COALESCE(SUM(dim), 0) FROM skills").fetchone()
+    with store._connect() as sconn:
+        h_stamp = sconn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(generation), 0), COALESCE(MAX(updated_ms), 0) FROM sf3_heads WHERE state = 'active'"
+        ).fetchone()
+        e_stamp = sconn.execute("SELECT COUNT(*) FROM sf3_edges").fetchone()
+
+    if int(h_stamp[0]) == 0 and int(s_stamp[0]) > 0:
+        backfill_v2_registry(db, cfg, now_ms=ts_ms)
+        with store._connect() as sconn:
+            h_stamp = sconn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(generation), 0), COALESCE(MAX(updated_ms), 0) FROM sf3_heads WHERE state = 'active'"
+            ).fetchone()
+            e_stamp = sconn.execute("SELECT COUNT(*) FROM sf3_edges").fetchone()
+
+    stamp = (int(s_stamp[0]), float(s_stamp[1]), int(s_stamp[2]), int(h_stamp[0]), int(h_stamp[1]), int(h_stamp[2]), int(e_stamp[0]))
+    cached = _CATALOG_MEM_CACHE.get(db_key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1], cached[2], cached[3]
+
+    active_catalog = store.get_active_catalog()
+    skills_by_name = {s["name"]: s for s in db.list_all_skills(include_embeddings=True)}
+    edges = store.get_edges_for_catalog()
+    if len(_CATALOG_MEM_CACHE) > 8:
+        _CATALOG_MEM_CACHE.clear()
+    _CATALOG_MEM_CACHE[db_key] = (stamp, active_catalog, skills_by_name, edges)
+    return active_catalog, skills_by_name, edges
+
+
+_FORMAT_AND_TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "powerpoint": ("pptx", "slides", "presentation", "deck"),
+    "pptx": ("powerpoint", "slides", "presentation", "deck"),
+    "slide": ("pptx", "slides", "presentation", "deck"),
+    "deck": ("pptx", "slides", "presentation"),
+    "excel": ("xlsx", "spreadsheet", "workbook", "sheet"),
+    "xlsx": ("excel", "spreadsheet", "workbook", "sheet"),
+    "workbook": ("xlsx", "excel", "spreadsheet"),
+    "spreadsheet": ("xlsx", "excel", "workbook"),
+    "word": ("docx", "document"),
+    "docx": ("word", "document"),
+    "pdf": ("pdf", "document", "extract"),
+    "postgresql": ("postgres", "sql", "database", "query"),
+    "postgres": ("postgresql", "sql", "database"),
+    "ga4": ("analytics", "tracking", "event", "attribution"),
+    "rtl": ("localization", "i18n", "locale", "internationalization"),
+    "localization": ("i18n", "locale", "rtl", "internationalization"),
+    "locale": ("i18n", "localization", "internationalization"),
+    "tla": ("tlaplus", "formal", "specification", "statechart"),
+    "rice": ("prioritization", "roadmap", "scoring"),
+    "sli": ("slo", "observability", "alert", "monitoring"),
+    "runbook": ("incident", "oncall", "alert", "recovery"),
+    "sop": ("operations", "process", "raci", "workflow"),
+    "adr": ("architecture", "decision"),
+}
+
+
+def _build_focused_fts_query(query_text: str, subtask: SubtaskSpec) -> str:
+    """Build a stopword-free, stem-and-alias-enriched FTS5 query string so all 16 BM25 slots carry high-IDF domain terms."""
+    base_tokens = extract_capability_tokens(f"{subtask.output} {query_text}")
+    enriched: List[str] = []
+    for tok in base_tokens:
+        clean = re.sub(r"[^a-z0-9_]", "", tok.lower())
+        if len(clean) >= 2 and clean not in enriched:
+            enriched.append(clean)
+        for syn in _FORMAT_AND_TECH_SYNONYMS.get(clean, ()):
+            if syn not in enriched:
+                enriched.append(syn)
+        if clean.endswith("ies") and len(clean) >= 5:
+            stem = clean[:-3] + "y"
+            if stem not in enriched:
+                enriched.append(stem)
+        elif clean.endswith("ing") and len(clean) >= 6:
+            stem = clean[:-3]
+            if stem not in enriched:
+                enriched.append(stem)
+    return " ".join(enriched[:16])
+
+
+def _expanded_token_set(text: str) -> set[str]:
+    toks = set(extract_capability_tokens(text))
+    extra: set[str] = set()
+    for t in toks:
+        clean = re.sub(r"[^a-z0-9_]", "", t.lower())
+        if clean:
+            extra.add(clean)
+            extra.update(_FORMAT_AND_TECH_SYNONYMS.get(clean, ()))
+            if clean.endswith("ies") and len(clean) >= 5:
+                extra.add(clean[:-3] + "y")
+    return toks | extra
+
+
+def _subtask_coverage_score(skill_row: Dict[str, Any], manifest: Dict[str, Any], subtask: SubtaskSpec, has_explicit_req: bool) -> float:
+    """Proportional, name-and-description-aligned capability coverage in [0.0, 1.0]."""
+    req_toks = _expanded_token_set(subtask.text)
+    out_toks = _expanded_token_set(subtask.output) if has_explicit_req else set()
+    if not req_toks and not out_toks:
+        return 0.0 if has_explicit_req else 1.0
+
+    caps = " ".join(manifest.get("capabilities") or [])
+    outs = " ".join(manifest.get("outputs") or [])
+    name_str = str(skill_row["name"]).replace("-", " ").replace("_", " ")
+    desc_str = str(skill_row.get("description") or "")
+    hay = f"{name_str} {desc_str} {skill_row.get('skill_card', '')} {skill_row.get('tags', '')} {caps} {outs}"
+
+    hay_toks = _expanded_token_set(hay)
+    if not hay_toks:
+        return 0.0
+
+    raw_name_parts = [p for p in re.split(r"[-_\s]+", str(skill_row["name"]).lower()) if len(p) >= 2]
+    name_toks = _expanded_token_set(name_str)
+    name_desc_toks = _expanded_token_set(f"{name_str} {desc_str}")
+
+    all_query_toks = req_toks | out_toks
+    overlap_all = len(req_toks & hay_toks)
+    if overlap_all == 0 and len(out_toks & hay_toks) == 0:
+        return 0.0
+
+    intent_ratio = min(1.0, overlap_all / max(1, min(5, len(req_toks))))
+    desc_ratio = min(1.0, len(req_toks & name_desc_toks) / max(1, min(4, len(req_toks))))
+    # Normalize by max(2, len(raw_name_parts)) so 1-word generic names ('signup') don't outscore 2-word domain skills ('ux-copy')
+    denom = max(2, len(raw_name_parts))
+    raw_name_hits = sum(1 for p in raw_name_parts if p in all_query_toks)
+    expanded_name_hits = len(all_query_toks & name_toks)
+    name_alignment = min(
+        1.0,
+        0.70 * (raw_name_hits / denom) + 0.30 * min(1.0, expanded_name_hits / denom),
+    )
+
+    if out_toks:
+        out_ratio = min(1.0, len(out_toks & name_desc_toks) / max(1, min(2, len(out_toks))))
+        out_any = min(1.0, len(out_toks & hay_toks) / max(1, min(2, len(out_toks))))
+        raw_sc = 0.32 * max(out_ratio, 0.75 * out_any) + 0.40 * desc_ratio + 0.14 * intent_ratio + 0.14 * name_alignment
+    else:
+        raw_sc = 0.52 * desc_ratio + 0.26 * intent_ratio + 0.22 * name_alignment
+
+    return round(min(1.0, 0.35 + 0.65 * raw_sc), 4)
+
+
+def _retrieve_and_rank_for_query(
+    query_text: str,
+    subtask: SubtaskSpec,
+    *,
+    has_explicit_req: bool,
+    skills_by_name: Dict[str, Dict[str, Any]],
+    catalog_by_name: Dict[str, Dict[str, Any]],
+    outcomes_by_skill: Dict[str, Dict[str, int]],
+    db: FoundryDB,
+    client: Any,
+    cfg: FoundryConfig,
+    allowed_tools: set[str],
+    denied_tools: set[str],
+    model_profile: str,
+    token_budget: int,
+    no_truncation: bool = False,
+) -> Tuple[List[Dict[str, Any]], Optional[List[float]]]:
+    """Run hybrid dense + FTS5 retrieval for one subtask and score every candidate with U02 expected-success math."""
+    query_vec: Optional[List[float]] = None
+    if client is not None and hasattr(client, "embed"):
+        try:
+            query_vec = client.embed(query_text, model=cfg.embed_model, keep_alive=cfg.embed_keep_alive)
+        except Exception:
+            query_vec = None
+
+    # Dense scores & 1-based ranks
+    dense_scores: Dict[str, float] = {}
+    if query_vec is not None:
+        for sname, srow in skills_by_name.items():
+            if sname not in catalog_by_name:
+                continue
+            vec = srow.get("embedding_vec") or []
+            dense_scores[sname] = cosine_similarity(query_vec, vec) if vec else 0.0
+    dense_order = sorted(dense_scores.keys(), key=lambda n: (-dense_scores[n], n))
+    dense_ranks = {n: i for i, n in enumerate(dense_order, start=1)}
+
+    # FTS5 BM25 scores & 1-based ranks (using stopword-free high-IDF domain query)
+    fts_query = _build_focused_fts_query(query_text, subtask) or query_text
+    fts_hits = db.fts_search(fts_query, limit=60)
+    fts_scores = {n: float(sc) for n, sc in fts_hits if n in catalog_by_name}
+    fts_order = sorted(fts_scores.keys(), key=lambda n: (-fts_scores[n], n))
+    fts_ranks = {n: i for i, n in enumerate(fts_order, start=1)}
+
+    candidate_names = set(dense_order[:40]) | set(fts_ranks.keys())
+    if not candidate_names and query_vec is not None:
+        candidate_names = set(dense_order[:20])
+
+    ranked: List[Dict[str, Any]] = []
+    over_budget_matches: List[Dict[str, Any]] = []
+
+    for sname in candidate_names:
+        srow = skills_by_name[sname]
+        crec = catalog_by_name[sname]
+        manifest = crec["manifest"]
+
+        # Hard tool & profile eligibility checks
+        req_tools = {str(t).lower() for t in (manifest.get("required_tools") or [])}
+        if req_tools & denied_tools:
+            continue
+        if allowed_tools and not (req_tools <= allowed_tools):
+            continue
+        profiles = [str(p).lower() for p in (manifest.get("profiles") or [])]
+        if not profiles or "*" in profiles or "default" in profiles or model_profile.lower() in profiles:
+            profile_fit = 1.0
+        elif any(p in model_profile.lower() for p in profiles):
+            profile_fit = 0.85
+        else:
+            profile_fit = 0.50
+
+        secs = manifest.get("sections") or []
+        full_cost = int(srow.get("token_est") or sum(int(s["token_est"]) for s in secs) or 1)
+        if full_cost <= token_budget:
+            eff_cost = full_cost
+            eff_sections = [str(s["id"]) for s in secs] or ["instructions"]
+        else:
+            # Try progressive mandatory-only section loading when multi-sectioned unless no_truncation was requested
+            if len(secs) >= 2 and not no_truncation:
+                sel = select_sections_within_budget(
+                    [{"id": s["id"], "tokens": s["token_est"], "mandatory": s["mandatory"]} for s in secs],
+                    budget=token_budget,
+                    approved=True,
+                )
+                if sel["action"] == "ok":
+                    eff_cost = int(sel["cost"])
+                    eff_sections = list(sel["loaded_sections"])
+                else:
+                    over_budget_matches.append({"skill": sname, "required_tokens": full_cost})
+                    continue
+            else:
+                over_budget_matches.append({"skill": sname, "required_tokens": full_cost})
+                continue
+
+        cov = _subtask_coverage_score(srow, manifest, subtask, has_explicit_req=has_explicit_req)
+        if cov <= 0.0 and query_vec is not None and dense_scores.get(sname, 0.0) >= 0.66:
+            # Monotonic floor below any lexical match (>= 0.35) so pure semantic synonyms aren't dropped but never invert lexical matches
+            cov = 0.25
+        if (
+            has_explicit_req
+            and cov <= 0.0
+            and fts_ranks.get(sname, 999) > 15
+            and (query_vec is None or dense_scores.get(sname, 0.0) < 0.54)
+        ):
+            continue
+
+        oc = outcomes_by_skill.get(sname, {"worked": 0, "used_and_failed": 0, "wrong_match": 0})
+        wins = max(0, int(oc.get("worked", 0)))
+        losses = max(0, int(oc.get("used_and_failed", 0)))
+        wrong = max(0, int(oc.get("wrong_match", 0)))
+        tot = wins + losses + wrong
+        reliability = (wins + 1.0) / (tot + 2.0) if tot > 0 else 0.5
+
+        cos_val = dense_scores.get(sname) if query_vec is not None else None
+        d_rank = dense_ranks.get(sname) if query_vec is not None else None
+        l_rank = fts_ranks.get(sname)
+        if cos_val is None and l_rank is None:
+            continue
+
+        rank_sc = compute_expected_rank_score(
+            cosine=cos_val,
+            dense_rank=d_rank,
+            lexical_rank=l_rank,
+            coverage=cov,
+            wins=wins,
+            losses=losses,
+            wrong=wrong,
+            profile=profile_fit,
+            cost=eff_cost,
+            budget=max(1, token_budget),
+            reliability=reliability,
+        )
+        ranked.append(
+            {
+                "skill": sname,
+                "version": int(crec["version"]),
+                "package_sha": str(crec["package_sha"]),
+                "description": str(srow.get("description") or ""),
+                "role": str(srow.get("role") or "domain"),
+                "token_est": eff_cost,
+                "sections": eff_sections,
+                "cosine_score": round(float(cos_val), 4) if cos_val is not None else 0.0,
+                "bm25_score": round(fts_scores.get(sname, 0.0), 4),
+                "coverage": round(cov, 4),
+                "score": round(rank_sc, 6),
+                "outcomes": oc,
+            }
+        )
+
+    ranked.sort(key=lambda r: (-r["score"], -r["coverage"], r["token_est"], r["skill"]))
+    return ranked, query_vec
+
+
+def execute_plan_v3(
+    db: FoundryDB,
+    store: V3Store,
+    client: Any,
+    cfg: FoundryConfig,
+    params: Dict[str, Any],
+    *,
+    use_judge: bool = True,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Execute foundry_plan_v3 (U01 -> U03 -> U02 -> U04 -> U17 cache & adaptive judge) and record sf3_decisions."""
+    ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    request_id = str(params["request_id"])
+    workspace = str(params["workspace"])
+    harness = str(params["harness"])
+    model = str(params["model"])
+    intent = str(params["intent"])
+    requirements = list(params.get("requirements") or [])
+    allowed_tools_list = list(params.get("allowed_tools") or [])
+    denied_tools_list = list(params.get("denied_tools") or [])
+    offline = bool(params.get("offline", False))
+    allow_discover = bool(params.get("allow_discover", False))
+    allow_create = bool(params.get("allow_create", False))
+    token_budget = int(params.get("token_budget", 8000))
+    max_skills = int(params.get("max_skills", 3))
+
+    flags = get_v3_flags(cfg)
+    input_payload = {
+        "workspace": workspace,
+        "harness": harness,
+        "model": model,
+        "intent": intent,
+        "requirements": requirements,
+        "allowed_tools": sorted(allowed_tools_list),
+        "denied_tools": sorted(denied_tools_list),
+        "offline": offline,
+        "allow_discover": allow_discover,
+        "allow_create": allow_create,
+        "token_budget": token_budget,
+        "max_skills": max_skills,
+    }
+    input_sha = canonical_sha256(input_payload)
+
+    # 1. Idempotency / request_id conflict check
+    existing_resp = store.get_existing_decision_by_request(workspace, harness, request_id, input_sha)
+    if existing_resp is not None:
+        return existing_resp
+
+    # 2. Ensure v3 active catalog is synchronized with active v2 index (with stamp-validated in-memory cache)
+    active_catalog, cached_skills_by_name, cached_edges = _load_stamped_catalog_and_skills(db, store, cfg, ts_ms)
+
+    policy_sha = compute_policy_sha(cfg, flags)
+    catalog_sha = compute_catalog_sha(active_catalog)
+    decision_id = f"dec-{hashlib.sha256(f'{workspace}|{harness}|{request_id}|{input_sha}'.encode('utf-8')).hexdigest()[:16]}"
+
+    def _finalize(
+        *,
+        action: str,
+        reason: str,
+        plan: List[Dict[str, Any]],
+        missing: List[str],
+        top3: List[str],
+        confidence: Optional[float],
+        judge_state: str,
+        review_ref: Optional[str] = None,
+        all_candidates: Sequence[Dict[str, Any]] = (),
+        cacheable: bool = True,
+    ) -> Dict[str, Any]:
+        est_tok = sum(int(p["cost_tokens"]) for p in plan)
+        resp = {
+            "ok": True,
+            "request_id": request_id,
+            "data": {
+                "decision_id": decision_id,
+                "action": action,
+                "reason": reason[:1000] or action,
+                "plan": plan,
+                "missing": [sanitize_identifier(m, fallback="req") for m in missing][:64],
+                "top3": list(dict.fromkeys(top3))[:3],
+                "estimated_tokens": est_tok,
+                "confidence": round(min(1.0, max(0.0, float(confidence))), 4) if confidence is not None else None,
+                "judge": judge_state,
+                "review_ref": sanitize_identifier(review_ref) if review_ref else None,
+                "policy_sha": policy_sha,
+                "catalog_sha": catalog_sha,
+            },
+        }
+        items: List[Dict[str, Any]] = []
+        chosen_names = {p["skill"] for p in plan}
+        seen_item_skills: set[str] = set()
+        for p in plan:
+            seen_item_skills.add(p["skill"])
+            items.append(
+                {
+                    "skill": p["skill"],
+                    "version": p["version"],
+                    "package_sha": p["package_sha"],
+                    "chosen": True,
+                    "cost": p["cost_tokens"],
+                }
+            )
+        for c in all_candidates:
+            cs = c["skill"]
+            if cs in seen_item_skills or cs not in catalog_by_name:
+                continue
+            seen_item_skills.add(cs)
+            items.append(
+                {
+                    "skill": cs,
+                    "version": int(catalog_by_name[cs]["version"]),
+                    "package_sha": str(catalog_by_name[cs]["package_sha"]),
+                    "chosen": cs in chosen_names,
+                    "cost": int(c.get("token_est", 0)),
+                }
+            )
+            if len(items) >= 8:
+                break
+
+        saved = store.record_decision(
+            decision_id=decision_id,
+            workspace=workspace,
+            request_key=request_id,
+            input_sha=input_sha,
+            actor=harness,
+            model=model,
+            policy_sha=policy_sha,
+            catalog_sha=catalog_sha,
+            intent_clean=" ".join(intent.split())[:1000],
+            constraints={
+                "requirements": requirements,
+                "allowed_tools": allowed_tools_list,
+                "denied_tools": denied_tools_list,
+                "offline": offline,
+                "allow_discover": allow_discover,
+                "allow_create": allow_create,
+                "max_skills": max_skills,
+            },
+            action=action,
+            reason=reason,
+            budget=token_budget,
+            response=resp,
+            items=items,
+            now_ms=ts_ms,
+        )
+        if cacheable and flags.get("cache"):
+            cache_key = canonical_sha256({**input_payload, "policy_sha": policy_sha, "catalog_sha": catalog_sha})
+            store.cache_put(
+                namespace="decision",
+                scope=workspace,
+                key=cache_key,
+                policy_sha=policy_sha,
+                catalog_sha=catalog_sha,
+                value=resp["data"],
+                ttl_s=int(flags.get("cache_ttl_s", 300)),
+                max_entries=int(flags.get("cache_entries", 256)),
+                now_ms=ts_ms,
+            )
+        return saved
+
+    catalog_by_name = {str(r["skill"]): r for r in active_catalog}
+
+    # 3. Decompose task (U01): check constraints, triviality, ambiguity, and ordered subtasks
+    decomp: DecomposedTask = decompose_task(
+        intent,
+        requirements=requirements,
+        allowed_tools=allowed_tools_list,
+        denied_tools=denied_tools_list,
+        offline=offline,
+        token_budget=token_budget,
+    )
+
+    if decomp.block_reason:
+        return _finalize(
+            action="block",
+            reason=decomp.block_reason,
+            plan=[],
+            missing=[],
+            top3=[],
+            confidence=None,
+            judge_state="bypassed",
+        )
+
+    if decomp.trivial:
+        return _finalize(
+            action="abstain",
+            reason="trivial_no_skill_needed",
+            plan=[],
+            missing=[],
+            top3=[],
+            confidence=None,
+            judge_state="bypassed",
+        )
+
+    if decomp.ambiguity_reason:
+        return _finalize(
+            action="clarify",
+            reason=decomp.ambiguity_reason,
+            plan=[],
+            missing=[],
+            top3=[],
+            confidence=None,
+            judge_state="bypassed",
+        )
+
+    # 4. Check decision cache when enabled (U17)
+    if flags.get("cache"):
+        cache_key = canonical_sha256({**input_payload, "policy_sha": policy_sha, "catalog_sha": catalog_sha})
+        cached_data = store.cache_get(
+            namespace="decision",
+            scope=workspace,
+            key=cache_key,
+            policy_sha=policy_sha,
+            catalog_sha=catalog_sha,
+            now_ms=ts_ms,
+        )
+        if isinstance(cached_data, dict):
+            return _finalize(
+                action=str(cached_data["action"]),
+                reason=str(cached_data["reason"]),
+                plan=list(cached_data["plan"]),
+                missing=list(cached_data["missing"]),
+                top3=list(cached_data["top3"]),
+                confidence=cached_data.get("confidence"),
+                judge_state="bypassed",
+                review_ref=cached_data.get("review_ref"),
+                cacheable=False,
+            )
+
+    skills_by_name = cached_skills_by_name
+    outcomes_by_skill = db.get_current_version_outcomes()
+    allowed_set = {t.strip().lower() for t in allowed_tools_list if t and t.strip()}
+    denied_set = {t.strip().lower() for t in denied_tools_list if t and t.strip()}
+    profile_id = f"{harness}.{model}"
+    edges = cached_edges
+    route_min = float(flags.get("route_min", 0.64))
+    has_explicit_reqs = bool(requirements)
+    no_truncation = bool(
+        re.search(
+            r"(?i)\bno\s+truncation\b|\b(?:load|read)\s+the\s+(?:entire|full|complete)\b",
+            intent,
+        )
+    )
+
+    # Build a flat catalog view for graph dependency expansion
+    graph_catalog = [
+        {
+            "skill": sname,
+            "version": int(crec["version"]),
+            "approved": True,
+            "compatible": True,
+            "requires": [
+                e["skill"] for e in (crec["manifest"].get("edges") or []) if e.get("relation") == "requires"
+            ],
+            "conflicts": [
+                e["skill"] for e in (crec["manifest"].get("edges") or []) if e.get("relation") == "conflicts"
+            ],
+            "tokens": int(skills_by_name.get(sname, {}).get("token_est") or 1),
+        }
+        for sname, crec in catalog_by_name.items()
+    ]
+
+    # 5. Multi-subtask composition path (U01 + U02 + U03 + U04 joint optimal assignment)
+    if decomp.multi_step:
+        per_sub_candidates: List[List[Dict[str, Any]]] = []
+        missing_reqs: List[str] = []
+        overall_top3: List[str] = []
+        over_budget_seen = False
+
+        for sub in decomp.subtasks:
+            sub_ranked, qvec = _retrieve_and_rank_for_query(
+                sub.text,
+                sub,
+                has_explicit_req=has_explicit_reqs,
+                skills_by_name=skills_by_name,
+                catalog_by_name=catalog_by_name,
+                outcomes_by_skill=outcomes_by_skill,
+                db=db,
+                client=client,
+                cfg=cfg,
+                allowed_tools=allowed_set,
+                denied_tools=denied_set,
+                model_profile=profile_id,
+                token_budget=token_budget,
+                no_truncation=no_truncation,
+            )
+            for c in sub_ranked[:2]:
+                if c["skill"] not in overall_top3:
+                    overall_top3.append(c["skill"])
+
+            if not sub_ranked and any(
+                int(s.get("token_est") or 0) > token_budget
+                and _subtask_coverage_score(s, catalog_by_name[sn]["manifest"], sub, has_explicit_reqs) > 0
+                for sn, s in skills_by_name.items()
+                if sn in catalog_by_name
+            ):
+                over_budget_seen = True
+
+            eff_min = (route_min - 0.12) if qvec is not None else 0.44
+            viable = [
+                c
+                for c in sub_ranked[:8]
+                if c["score"] >= eff_min and (c["coverage"] > 0.0 or c["cosine_score"] >= 0.56)
+            ]
+            if not viable:
+                if sub.required:
+                    missing_reqs.append(sub.id)
+                per_sub_candidates.append([])
+            else:
+                per_sub_candidates.append(viable)
+
+        if not missing_reqs and all(per_sub_candidates):
+            # Joint bounded search (<= 512 states) maximizing total expected score across distinct skills within token_budget
+            best_combo: Optional[Tuple[float, int, List[Dict[str, Any]]]] = None
+            any_combo_over_budget = False
+            states = 0
+
+            def _search(step_idx: int, current: List[Dict[str, Any]], used_set: set[str], tok_sum: int, sc_sum: float) -> None:
+                nonlocal best_combo, any_combo_over_budget, states
+                if states >= 512:
+                    return
+                if step_idx == len(per_sub_candidates):
+                    states += 1
+                    if tok_sum <= token_budget:
+                        if best_combo is None or (round(sc_sum, 6), -tok_sum) > (round(best_combo[0], 6), -best_combo[1]):
+                            best_combo = (sc_sum, tok_sum, list(current))
+                    else:
+                        any_combo_over_budget = True
+                    return
+                for cand in per_sub_candidates[step_idx]:
+                    if cand["skill"] in used_set:
+                        continue
+                    _search(
+                        step_idx + 1,
+                        current + [cand],
+                        used_set | {cand["skill"]},
+                        tok_sum + int(cand["token_est"]),
+                        sc_sum + float(cand["score"]),
+                    )
+
+            _search(0, [], set(), 0, 0.0)
+
+            chosen_steps: List[Dict[str, Any]] = []
+            step_scores: List[float] = []
+            if best_combo is not None:
+                for c_item, sub in zip(best_combo[2], decomp.subtasks):
+                    chosen_steps.append(
+                        {
+                            "skill": c_item["skill"],
+                            "version": c_item["version"],
+                            "package_sha": c_item["package_sha"],
+                            "step_id": f"s{len(chosen_steps) + 1}",
+                            "sections": c_item["sections"],
+                            "covers": [sub.id],
+                            "after": [f"s{len(chosen_steps)}"] if chosen_steps else [],
+                            "cost_tokens": int(c_item["token_est"]),
+                        }
+                    )
+                    step_scores.append(float(c_item["score"]))
+            elif any_combo_over_budget:
+                over_budget_seen = True
+                missing_reqs = [s.id for s in decomp.subtasks if s.required]
+            else:
+                # Fallback when only 1 single skill in the vault covers all subtasks
+                shared = per_sub_candidates[0][0]
+                if int(shared["token_est"]) <= token_budget:
+                    chosen_steps = [
+                        {
+                            "skill": shared["skill"],
+                            "version": shared["version"],
+                            "package_sha": shared["package_sha"],
+                            "step_id": "s1",
+                            "sections": shared["sections"],
+                            "covers": [s.id for s in decomp.subtasks],
+                            "after": [],
+                            "cost_tokens": int(shared["token_est"]),
+                        }
+                    ]
+                    step_scores = [float(shared["score"])]
+                else:
+                    over_budget_seen = True
+                    missing_reqs = [s.id for s in decomp.subtasks if s.required]
+        else:
+            chosen_steps = []
+            step_scores = []
+
+        if missing_reqs:
+            if over_budget_seen:
+                return _finalize(
+                    action="block",
+                    reason="budget",
+                    plan=[],
+                    missing=missing_reqs,
+                    top3=overall_top3,
+                    confidence=None,
+                    judge_state="bypassed",
+                )
+            return _finalize(
+                action="abstain",
+                reason="missing_required_capability",
+                plan=[],
+                missing=missing_reqs,
+                top3=overall_top3,
+                confidence=None,
+                judge_state="bypassed",
+            )
+
+        # Verify graph dependencies, conflicts, max_skills, and total budget across the composed sequence
+        dep_res = resolve_skill_dependencies(
+            [st["skill"] for st in chosen_steps],
+            graph_catalog,
+            edges=edges,
+            max_skills=max_skills,
+            budget=token_budget,
+        )
+        if dep_res.action == "block":
+            return _finalize(
+                action="block",
+                reason=dep_res.reason,
+                plan=[],
+                missing=dep_res.missing,
+                top3=overall_top3,
+                confidence=None,
+                judge_state="bypassed",
+            )
+
+        # Rebuild ordered plan if prerequisite skills were prepended by graph resolution
+        by_step_skill = {st["skill"]: st for st in chosen_steps}
+        final_plan: List[Dict[str, Any]] = []
+        for idx, sname in enumerate(dep_res.skills, start=1):
+            if sname in by_step_skill:
+                st = dict(by_step_skill[sname])
+                st["step_id"] = f"s{idx}"
+                st["after"] = [f"s{idx - 1}"] if idx > 1 else []
+                final_plan.append(st)
+            else:
+                crec = catalog_by_name[sname]
+                srow = skills_by_name[sname]
+                secs = [str(s["id"]) for s in (crec["manifest"].get("sections") or [])] or ["instructions"]
+                final_plan.append(
+                    {
+                        "skill": sname,
+                        "version": int(crec["version"]),
+                        "package_sha": str(crec["package_sha"]),
+                        "step_id": f"s{idx}",
+                        "sections": secs,
+                        "covers": [],
+                        "after": [f"s{idx - 1}"] if idx > 1 else [],
+                        "cost_tokens": int(srow.get("token_est") or 1),
+                    }
+                )
+
+        final_action = "select" if len(final_plan) == 1 else "compose"
+        avg_conf = sum(step_scores) / max(1, len(step_scores))
+        return _finalize(
+            action=final_action,
+            reason="composed_sequence" if final_action == "compose" else "covers_requirements",
+            plan=final_plan,
+            missing=[],
+            top3=overall_top3,
+            confidence=avg_conf,
+            judge_state="bypassed",
+        )
+
+    # 6. Single-objective path (U02 + U17 adaptive judge + optional U05/U08 staged fallback)
+    sub0 = decomp.subtasks[0]
+    query_str = f"{intent} {' '.join(decomp.mandatory_terms)}".strip()
+    ranked, qvec = _retrieve_and_rank_for_query(
+        query_str,
+        sub0,
+        has_explicit_req=has_explicit_reqs,
+        skills_by_name=skills_by_name,
+        catalog_by_name=catalog_by_name,
+        outcomes_by_skill=outcomes_by_skill,
+        db=db,
+        client=client,
+        cfg=cfg,
+        allowed_tools=allowed_set,
+        denied_tools=denied_set,
+        model_profile=profile_id,
+        token_budget=token_budget,
+        no_truncation=no_truncation,
+    )
+    top3 = [c["skill"] for c in ranked[:3]]
+
+    # Check if budget was the sole reason zero candidates survived
+    if not ranked and catalog_by_name:
+        any_cov_over_budget = any(
+            int(s.get("token_est") or 0) > token_budget
+            and _subtask_coverage_score(s, catalog_by_name[sn]["manifest"], sub0, has_explicit_reqs) > 0
+            for sn, s in skills_by_name.items()
+            if sn in catalog_by_name
+        )
+        if any_cov_over_budget:
+            return _finalize(
+                action="block",
+                reason="budget",
+                plan=[],
+                missing=[],
+                top3=[],
+                confidence=None,
+                judge_state="bypassed",
+            )
+
+    judge_state = "bypassed"
+    winner: Optional[Dict[str, Any]] = None
+
+    if ranked:
+        top1 = ranked[0]
+        top2 = ranked[1] if len(ranked) > 1 else None
+        cos1 = top1["cosine_score"]
+        margin = cos1 - (top2["cosine_score"] if top2 else 0.0)
+        skip_cos = float(flags.get("judge_skip_cosine", 0.80))
+        skip_margin = float(flags.get("judge_skip_margin", 0.14))
+
+        if use_judge and cfg.judge_enabled and client is not None and hasattr(client, "chat"):
+            if qvec is not None and cos1 >= skip_cos and margin >= skip_margin:
+                judge_state = "bypassed"
+                winner = top1
+            else:
+                shortlist = [
+                    {
+                        "name": c["skill"],
+                        "role": c["role"],
+                        "description": c["description"],
+                        "outcomes": c["outcomes"],
+                    }
+                    for c in ranked[: cfg.judge_top_n]
+                ]
+                jres = judge_candidates(client, cfg, intent, shortlist)
+                if jres.used:
+                    if jres.pick:
+                        judge_state = "picked"
+                        winner = next((c for c in ranked if c["skill"] == jres.pick), None)
+                    else:
+                        judge_state = "rejected"
+                        winner = None
+                else:
+                    judge_state = "unavailable" if jres.error else "bypassed"
+                    eff_min = (route_min - 0.08) if qvec is not None else 0.46
+                    if top1["score"] >= eff_min and (top1["coverage"] > 0.0 or top1["cosine_score"] >= 0.56):
+                        winner = top1
+        else:
+            eff_min = (route_min - 0.08) if qvec is not None else 0.46
+            if top1["score"] >= eff_min and (top1["coverage"] > 0.0 or top1["cosine_score"] >= 0.56):
+                winner = top1
+
+    if winner is not None:
+        top3 = [winner["skill"], *[s for s in top3 if s != winner["skill"]]][:3]
+        dep_res = resolve_skill_dependencies(
+            [winner["skill"]],
+            graph_catalog,
+            edges=edges,
+            max_skills=max_skills,
+            budget=token_budget,
+        )
+        if dep_res.action == "block":
+            return _finalize(
+                action="block",
+                reason=dep_res.reason,
+                plan=[],
+                missing=dep_res.missing,
+                top3=top3,
+                confidence=None,
+                judge_state=judge_state,
+                all_candidates=ranked,
+            )
+
+        plan_steps: List[Dict[str, Any]] = []
+        for idx, sname in enumerate(dep_res.skills, start=1):
+            crec = catalog_by_name[sname]
+            srow = skills_by_name[sname]
+            secs = winner["sections"] if sname == winner["skill"] else (
+                [str(s["id"]) for s in (crec["manifest"].get("sections") or [])] or ["instructions"]
+            )
+            tok = int(winner["token_est"]) if sname == winner["skill"] else int(srow.get("token_est") or 1)
+            covers = [sub0.id] if (has_explicit_reqs and sname == winner["skill"]) else []
+            plan_steps.append(
+                {
+                    "skill": sname,
+                    "version": int(crec["version"]),
+                    "package_sha": str(crec["package_sha"]),
+                    "step_id": f"s{idx}",
+                    "sections": secs,
+                    "covers": covers,
+                    "after": [f"s{idx - 1}"] if idx > 1 else [],
+                    "cost_tokens": tok,
+                }
+            )
+        act = "select" if len(plan_steps) == 1 else "compose"
+        return _finalize(
+            action=act,
+            reason=f"covers_{sanitize_identifier(sub0.output)}" if has_explicit_reqs else "matched_active_skill",
+            plan=plan_steps,
+            missing=[],
+            top3=top3,
+            confidence=winner["score"],
+            judge_state=judge_state,
+            all_candidates=ranked,
+        )
+
+    # 7. Optional stage-only Discovery (U05) or Creation (U08) when explicitly permitted -> action='pending'
+    missing_list = [sub0.id] if has_explicit_reqs else []
+    if allow_discover and not offline:
+        dres = discover_skills(db, client, cfg, intent, limit=3, offline=offline, skip_if_local_hit=False)
+        eligible_ext = [c for c in dres.candidates if not c.get("already_in_vault")]
+        if eligible_ext:
+            acq = acquire_candidate(db, cfg, eligible_ext[0]["id"], promote=False, ollama_client=client)
+            if acq.status in ("STAGED", "PENDING_REVIEW") and acq.run_id:
+                return _finalize(
+                    action="pending",
+                    reason=f"staged_external_candidate:{acq.skill_name}",
+                    plan=[],
+                    missing=missing_list,
+                    top3=top3,
+                    confidence=None,
+                    judge_state=judge_state,
+                    review_ref=acq.run_id,
+                    all_candidates=ranked,
+                )
+
+    if allow_create:
+        cr = create_skill(
+            db,
+            cfg,
+            intent,
+            requirements=[sub0.text] if has_explicit_reqs else None,
+            client=None if offline else client,
+            promote=False,
+            ollama_client=client,
+        )
+        if cr.status == "STAGED" and cr.run_id:
+            return _finalize(
+                action="pending",
+                reason=f"staged_created_candidate:{cr.skill_name}",
+                plan=[],
+                missing=missing_list,
+                top3=top3,
+                confidence=None,
+                judge_state=judge_state,
+                review_ref=cr.run_id,
+                all_candidates=ranked,
+            )
+
+    return _finalize(
+        action="abstain",
+        reason="explicit_judge_rejection" if judge_state == "rejected" else "no_matching_active_skill",
+        plan=[],
+        missing=missing_list,
+        top3=top3,
+        confidence=None,
+        judge_state=judge_state,
+        all_candidates=ranked,
+    )
