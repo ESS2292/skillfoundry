@@ -52,6 +52,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system diagrams, SQLit
 
 ### 1. Install SkillFoundry
 
+The [v0.3.0 GitHub release](https://github.com/ESS2292/skillfoundry/releases/tag/v0.3.0) includes a Python wheel and source distribution. PyPI publication is pending trusted-publisher setup. Until then, the release artifacts are the direct installation route.
+
+In a clean Python 3.11+ virtual environment, install the published wheel:
+
+```bash
+python -m pip install "https://github.com/ESS2292/skillfoundry/releases/download/v0.3.0/skillfoundry-0.3.0-py3-none-any.whl"
+skillfoundry --help
+```
+
+For contributors, benchmarks and the synthetic demo, use a source checkout instead:
+
 ```bash
 git clone https://github.com/ESS2292/skillfoundry.git
 cd skillfoundry
