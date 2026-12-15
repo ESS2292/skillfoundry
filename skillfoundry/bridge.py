@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -22,6 +23,35 @@ from skillfoundry.db import FoundryDB
 from skillfoundry.judge import _extract_json_object
 from skillfoundry.ollama_client import OllamaClient
 from skillfoundry.scorer import score_all_skills
+
+_TASK_RECORD_FIELDS = set(getattr(TaskRecord, "__dataclass_fields__", {}).keys())
+_EDIT_RECORD_FIELDS = set(getattr(EditRecord, "__dataclass_fields__", {}).keys())
+_CYCLE_ACCEPTS_BACKEND = "backend" in inspect.signature(skillopt_run_sleep_cycle).parameters
+
+
+def _make_task_record(**kwargs: Any) -> TaskRecord:
+    """Construct a TaskRecord across both PyPI skillopt==0.2.0 and git HEAD."""
+    skill_hint = str(kwargs.get("skill_hint") or "")
+    filtered = {k: v for k, v in kwargs.items() if k in _TASK_RECORD_FIELDS}
+    rec = TaskRecord(**filtered)
+    if "skill_hint" not in _TASK_RECORD_FIELDS:
+        setattr(rec, "skill_hint", skill_hint)
+    return rec
+
+
+def _make_edit_record(**kwargs: Any) -> EditRecord:
+    """Construct an EditRecord across both PyPI skillopt==0.2.0 and git HEAD."""
+    filtered = {k: v for k, v in kwargs.items() if k in _EDIT_RECORD_FIELDS}
+    rec = EditRecord(**filtered)
+    for k, v in kwargs.items():
+        if k not in _EDIT_RECORD_FIELDS:
+            setattr(rec, k, v)
+    return rec
+
+
+def _replay_soft_score(res: ReplayResult) -> float:
+    """Read soft score across ReplayResult variants (.soft_score vs .soft)."""
+    return float(getattr(res, "soft_score", getattr(res, "soft", 0.0)))
 
 
 class OllamaSleepBackend(SleepBackend):
@@ -104,13 +134,13 @@ class OllamaSleepBackend(SleepBackend):
         for t, r in failures[:6]:
             source_ids.append(t.id)
             fail_lines.append(
-                f"- [{t.id}] Intent: {t.intent} | Rubric: {t.reference} | Score: {r.soft_score:.2f} | Rationale: {r.judge_rationale}"
+                f"- [{t.id}] Intent: {t.intent} | Rubric: {t.reference} | Score: {_replay_soft_score(r):.2f} | Rationale: {r.judge_rationale}"
             )
         succ_lines = []
         for t, r in successes[:6]:
             source_ids.append(t.id)
             succ_lines.append(
-                f"- [{t.id}] Intent: {t.intent} | Score: {r.soft_score:.2f} | Rationale: {r.judge_rationale}"
+                f"- [{t.id}] Intent: {t.intent} | Score: {_replay_soft_score(r):.2f} | Rationale: {r.judge_rationale}"
             )
 
         mode_guidance = (
@@ -151,7 +181,7 @@ class OllamaSleepBackend(SleepBackend):
             if op in ("add", "replace") and not content:
                 continue
             edits.append(
-                EditRecord(
+                _make_edit_record(
                     target="skill",
                     op=op,
                     content=content,
@@ -247,7 +277,7 @@ def _generate_synthetic_stress_tasks(
     records: List[TaskRecord] = []
     for idx, item in enumerate(generated):
         records.append(
-            TaskRecord(
+            _make_task_record(
                 id=f"{sname}-synth-{idx + 1}",
                 project=str(cfg.home_path),
                 intent=item["intent"],
@@ -358,7 +388,7 @@ def export_tasks_for_sleep(
             ftype = str(f.get("failure_type") or "other")
             split = "val" if (idx % 3 == 2) else "train"
             tasks.append(
-                TaskRecord(
+                _make_task_record(
                     id=f"{sname}-fail-{idx + 1}",
                     project=str(cfg.home_path),
                     intent=intent,
@@ -377,7 +407,7 @@ def export_tasks_for_sleep(
         for idx, a in enumerate(anchors[: cfg.golden_anchors_per_skill]):
             split = "val" if (idx % 2 == 0) else "train"
             tasks.append(
-                TaskRecord(
+                _make_task_record(
                     id=f"{sname}-anchor-{idx + 1}",
                     project=str(cfg.home_path),
                     intent=str(a["intent"]),
@@ -407,7 +437,7 @@ def export_tasks_for_sleep(
             synthetic_total += len(synth)
 
         # Guarantee at least 1 val task ONLY among real observed tasks (dream tasks remain train-only)
-        real_skill_tasks = [t for t in tasks if t.skill_hint == sname and t.origin == "real"]
+        real_skill_tasks = [t for t in tasks if getattr(t, "skill_hint", "") == sname and t.origin == "real"]
         if len(real_skill_tasks) >= 2 and not any(t.split == "val" for t in real_skill_tasks):
             real_skill_tasks[-1].split = "val"
 
@@ -419,9 +449,108 @@ def export_tasks_for_sleep(
         transcript_source="skillfoundry_proactive_sqlite",
         n_sessions=len(tasks),
     )
+    for task_obj, task_dict in zip(tasks, payload.get("tasks") or []):
+        hint = getattr(task_obj, "skill_hint", "")
+        if hint and "skill_hint" not in task_dict:
+            task_dict["skill_hint"] = hint
     payload["reviewed"] = bool(tasks) and synthetic_total == 0 and all(t.origin == "real" for t in tasks)
     write_tasks_file(str(tasks_path), payload)
     return tasks, selected_skills, tasks_path, synthetic_total
+
+
+def _run_compat_fanout_cycle(
+    db: FoundryDB,
+    cfg: FoundryConfig,
+    *,
+    run_id: str,
+    selected_skills: List[str],
+    tasks: List[TaskRecord],
+    backend_obj: Optional[SleepBackend],
+    dry_run: bool,
+) -> Tuple[Optional[str], List[Dict[str, Any]], List[str]]:
+    """Run multi-skill gated consolidation on PyPI skillopt==0.2.0 via dream_consolidate."""
+    from skillopt_sleep.dream import dream_consolidate
+
+    backend = backend_obj or MockBackend()
+    staged_rows: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    report_lines: List[str] = [f"# SkillFoundry Sleep Report ({run_id})", ""]
+    sf_stage = cfg.staging_path / run_id
+
+    for sname in selected_skills:
+        if cfg.sleep_max_tokens_per_night > 0 and backend.tokens_used() >= cfg.sleep_max_tokens_per_night:
+            notes.append(f"Stopped at nightly token budget ({cfg.sleep_max_tokens_per_night}).")
+            break
+        row = db.get_skill(sname)
+        if not row:
+            continue
+        live_path = Path(row["canonical_path"])
+        if not live_path.exists():
+            continue
+        skill_tasks = [
+            t for t in tasks
+            if getattr(t, "skill_hint", "") == sname or (t.tags and t.tags[0] == sname)
+        ]
+        if not skill_tasks:
+            continue
+
+        raw_bytes = live_path.read_bytes()
+        live_sha = hashlib.sha256(raw_bytes).hexdigest()
+        raw_skill = raw_bytes.decode("utf-8", errors="replace")
+
+        res = dream_consolidate(
+            backend,
+            skill_tasks,
+            raw_skill,
+            "",
+            edit_budget=int(cfg.sleep_edit_budget),
+            gate_mode="on",
+            evolve_skill=True,
+            evolve_memory=False,
+        )
+        report_lines.append(
+            f"- `{sname}`: baseline={res.baseline_score:.3f} -> candidate={res.candidate_score:.3f} "
+            f"(gate={res.gate_action}, accepted={res.accepted})"
+        )
+        if not dry_run and res.accepted and res.new_skill and res.new_skill != raw_skill:
+            sf_stage.mkdir(parents=True, exist_ok=True)
+            prop_name = f"proposed_SKILL.{sname}.md"
+            prop_bytes = res.new_skill.encode("utf-8")
+            (sf_stage / prop_name).write_bytes(prop_bytes)
+            staged_rows.append(
+                {
+                    "skill_name": sname,
+                    "change_type": "adopt_sleep",
+                    "proposed_file": prop_name,
+                    "live_skill_path": str(live_path),
+                    "sha256": hashlib.sha256(prop_bytes).hexdigest(),
+                    "live_sha256": live_sha,
+                    "skillopt_staging_dir": str(sf_stage),
+                }
+            )
+
+    if staged_rows:
+        (sf_stage / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": "skillfoundry-staging",
+                    "schema_version": 1,
+                    "kind": "sleep_fanout",
+                    "run_id": run_id,
+                    "created_at": time.time(),
+                    "skillopt_staging_dir": str(sf_stage),
+                    "skills": staged_rows,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (sf_stage / "report.md").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+        return str(sf_stage), staged_rows, notes
+
+    notes.append("Sleep cycle completed with no staged proposals (gate rejected or dry-run).")
+    return None, [], notes
 
 
 def run_foundry_sleep(
@@ -488,6 +617,30 @@ def run_foundry_sleep(
         backend_obj = MockBackend()
     elif chosen_backend == "ollama":
         backend_obj = OllamaSleepBackend(cfg, client=ollama_client)
+
+    if not _CYCLE_ACCEPTS_BACKEND:
+        staged_dir, staged_rows, notes = _run_compat_fanout_cycle(
+            db,
+            cfg,
+            run_id=run_id,
+            selected_skills=selected_skills,
+            tasks=tasks,
+            backend_obj=backend_obj,
+            dry_run=dry_run,
+        )
+        return SleepBridgeResult(
+            run_id=run_id,
+            tasks_file=str(tasks_path),
+            target_skills=selected_skills,
+            tasks_exported=len(tasks),
+            synthetic_tasks_generated=synth_count,
+            backend_used=chosen_backend,
+            evolve_policy=eff_policy,
+            dry_run=dry_run,
+            staging_dir=staged_dir,
+            staged_skills=staged_rows,
+            notes=notes,
+        )
 
     outcome = skillopt_run_sleep_cycle(
         sleep_cfg,
