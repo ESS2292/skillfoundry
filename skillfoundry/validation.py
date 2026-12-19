@@ -21,6 +21,7 @@ from skillfoundry.policy import (
     validate_safe_skill_name,
 )
 from skillfoundry.retrieval import cosine_similarity
+from skillfoundry.sandbox import pack_skill_for_context, run_sandbox_suite
 
 _HARDCODED_ABS_PATH_RE = re.compile(r"(?i)(?:[A-Z]:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
 _REF_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -147,10 +148,11 @@ def _llm_baseline_eval(
                 keep_alive="0",
                 timeout_s=cfg.judge_timeout_s,
             )
-            # 2. Candidate-guided attempt
+            # 2. Candidate-guided attempt (section-aware packing — never blindly truncates large skills!)
+            packed_skill = pack_skill_for_context(skill_text, max_chars=4000, query_text=prompt)
             cand_ans = client.chat(
                 [
-                    {"role": "system", "content": f"Follow this skill strictly:\n{skill_text[:4000]}"},
+                    {"role": "system", "content": f"Follow this skill strictly:\n{packed_skill}"},
                     {"role": "user", "content": prompt},
                 ],
                 model=cfg.judge_model,
@@ -327,7 +329,7 @@ def validate_skill_package(
         except Exception:
             pass
 
-    # Evaluation & baseline comparison
+    # Evaluation, isolated sandbox trial execution & baseline comparison
     det_cases = _deterministic_eval_cases(parsed.name, parsed.description, parsed.body)
     det_cand = sum(1.0 for c in det_cases if c["candidate_pass"]) / len(det_cases)
     det_base = sum(1.0 for c in det_cases if c["baseline_pass"]) / len(det_cases)
@@ -336,6 +338,34 @@ def validate_skill_package(
     baseline_score = det_base
     candidate_score = det_cand
     behavioral_ok = True
+    sandbox_ok = True
+
+    # Run isolated subprocess/static sandbox suite whenever scripts or tests/cases.json are present (only if security passed)
+    sandbox_res = None
+    if security_ok:
+        has_tests_or_scripts = (pkg / "tests" / "cases.json").is_file() or any(
+            p.is_file() and p.suffix.lower() in SCRIPT_EXTS for p in pkg.rglob("*")
+        )
+        if has_tests_or_scripts:
+            sandbox_res = run_sandbox_suite(pkg)
+            if sandbox_res.ran:
+                for sc in sandbox_res.cases:
+                    test_cases.append(
+                        {
+                            "id": f"sandbox:{sc.case_id}",
+                            "kind": sc.kind,
+                            "passed": sc.passed,
+                            "exit_code": sc.exit_code,
+                            "timed_out": sc.timed_out,
+                            "duration_ms": sc.duration_ms,
+                            "checks_passed": sc.checks_passed,
+                            "checks_failed": sc.checks_failed,
+                        }
+                    )
+                if not sandbox_res.passed:
+                    sandbox_ok = False
+                    failed_ids = [c.case_id for c in sandbox_res.cases if not c.passed]
+                    issues.append(f"Isolated sandbox trial failed on cases: {', '.join(failed_ids)}")
 
     if run_behavioral:
         if client is None:
@@ -373,6 +403,7 @@ def validate_skill_package(
         and portability_ok
         and redundancy_ok
         and behavioral_ok
+        and sandbox_ok
         and (delta_score > 0.0)
         and (candidate_score >= 0.65)
     )

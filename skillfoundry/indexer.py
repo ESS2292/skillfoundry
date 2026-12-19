@@ -433,4 +433,11 @@ def reindex_all(
         room_indexed=room_indexed,
         embed_backend_used=embed_backend_used,
     )
+    try:
+        from skillfoundry.v3.planner import invalidate_catalog_cache
+
+        invalidate_catalog_cache(db.db_path)
+    except Exception:
+        pass
+
     return report, scan

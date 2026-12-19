@@ -4,6 +4,7 @@ import pytest
 
 from benchmarks.run_benchmarks import ROUTING_BASELINE, routing_gate
 from skillfoundry.cli import main
+from skillfoundry.config import FoundryConfig
 from skillfoundry.starter import source_assets
 
 
@@ -38,3 +39,11 @@ def test_routing_gate_fails_missing_category_or_unsafe_activation():
     errors = routing_gate(report)
     assert len(errors) == 2
     assert "constrained: 0 correct" in errors[0]
+
+
+def test_config_load_handles_utf8_bom(tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_bytes(b'\xef\xbb\xbf{"v3": {"enabled": true, "mode": "active"}, "judge_top_n": 7}\n')
+    loaded = FoundryConfig.load(cfg_path)
+    assert loaded.v3.get("mode") == "active"
+    assert loaded.judge_top_n == 7

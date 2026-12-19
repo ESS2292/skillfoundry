@@ -4,6 +4,20 @@ All notable changes to SkillFoundry are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Added
+- **Blinded Paired Evaluation Worker (`skillfoundry/v3/eval_worker.py`, `skillfoundry eval-run`):** Dequeues `sf3_evaluations`, runs blinded paired baseline-vs-candidate trials, persists `sf3_trials`, computes cluster-bootstrap confidence bounds, and stages human-reviewed approvals (`auto_promote` remains disabled).
+- **Automated Dependency Graph Enricher (`skillfoundry/v3/graph_enricher.py`, `skillfoundry enrich-graph`):** Infers required tools, I/O artifacts, permission surfaces, and `sf3_edges` (`requires`, `conflicts`, `complements`, `alternative`) across active catalogs.
+- **Overlap-Cluster Consolidation & Playbook Synthesis (`skillfoundry/consolidation.py`, `skillfoundry cluster-consolidate`):** Stages non-destructive router-hub drafts for high-overlap clusters and composite playbooks from recurring multi-skill decision chains.
+- **Isolated Subprocess Behavioral Sandbox & Context Packer (`skillfoundry/sandbox.py`):** Runs candidate validation fixtures inside isolated subprocess sandboxes and packs section-aware multi-skill context within strict token budgets.
+- **Strict SemVer & Automated `SKILL_CARD.md` Documentation (`skillfoundry/semver_docs.py`):** Computes deterministic `patch`/`minor`/`major` semantic version bumps across revisions and generates standardized `SKILL_CARD.md` summaries.
+- **Cross-Harness Lockfiles, Passive Hooks & MCP Health Checks (`skillfoundry/harness_sync.py`, `skillfoundry sync-harnesses`):** Generates deterministic `skillfoundry.lock.json` active-version lockfiles, non-blocking passive telemetry hooks (`.sh` / `.ps1`), and strictly read-only MCP client config diagnostics.
+- **Local Governance & Evidence Dashboard (`skillfoundry/dashboard_ui.py`, `skillfoundry dashboard`):** Zero-dependency `127.0.0.1`-only local HTTP dashboard with CSRF, Same-Origin, and SHA-256 digest-pinned governance review.
+
+### Fixed
+- **Windows UTF-8 BOM Config Loading (`config.py`, `harness_sync.py`, `cli.py`):** Decode user-editable JSON configuration and lockfiles with `utf-8-sig` so files saved with a Windows UTF-8 BOM load without `JSONDecodeError`.
+
 ## [0.3.1] - 2026-12-15
 
 - Bundle the canonical entry skill, client templates, and synthetic skills in

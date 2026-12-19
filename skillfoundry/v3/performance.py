@@ -2,9 +2,36 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from skillfoundry.config import FoundryConfig
+from skillfoundry.db import FoundryDB
+from skillfoundry.v3.identity import canonical_sha256, parse_markdown_sections
 from skillfoundry.v3.ranking import rank_eligible_candidates
+from skillfoundry.v3.reader import build_skill_outline_markdown
+from skillfoundry.v3.store import V3Store
+
+# Workspace/repo context indicator files -> stack signal keywords for predictive prefetch
+_WORKSPACE_SIGNAL_FILES: Dict[str, Tuple[str, ...]] = {
+    "pyproject.toml": ("python", "pytest", "pip"),
+    "requirements.txt": ("python", "pip"),
+    "package.json": ("node", "javascript", "typescript", "npm"),
+    "tsconfig.json": ("typescript", "node"),
+    "next.config.js": ("nextjs", "react", "typescript"),
+    "next.config.mjs": ("nextjs", "react", "typescript"),
+    "next.config.ts": ("nextjs", "react", "typescript"),
+    "Cargo.toml": ("rust", "cargo"),
+    "go.mod": ("go", "golang"),
+    "Dockerfile": ("docker", "container"),
+    "wrangler.toml": ("cloudflare", "workers", "wrangler"),
+    "wrangler.jsonc": ("cloudflare", "workers", "wrangler"),
+    "firebase.json": ("firebase", "firestore"),
+    "vercel.json": ("vercel", "deployment"),
+    "terraform.tf": ("terraform", "iac"),
+    "main.tf": ("terraform", "iac"),
+}
 
 
 def predictive_prefetch_v3(
@@ -145,3 +172,195 @@ def adaptive_route_compute_v3(
         "skills": ranked["skills"],
         "judge_calls": 0,
     }
+
+
+def detect_workspace_signals(workspace_dir: Optional[Path]) -> List[str]:
+    """Read-only workspace file inspection to extract stack signals for predictive prefetch."""
+    if workspace_dir is None:
+        return []
+    root = Path(workspace_dir)
+    if not root.is_dir():
+        return []
+    signals: List[str] = []
+    for fname, sigs in _WORKSPACE_SIGNAL_FILES.items():
+        if (root / fname).exists():
+            for s in sigs:
+                if s not in signals:
+                    signals.append(s)
+    if (root / ".github" / "workflows").is_dir():
+        for s in ("ci", "github", "actions"):
+            if s not in signals:
+                signals.append(s)
+    return signals
+
+
+def build_outline_cache_key(skill: str, version: int, package_sha: str) -> str:
+    return canonical_sha256({"kind": "outline", "skill": skill, "version": int(version), "package_sha": package_sha.lower()})
+
+
+def prefetch_for_workspace_context(
+    db: FoundryDB,
+    store: V3Store,
+    cfg: FoundryConfig,
+    *,
+    workspace: str,
+    policy_sha: str,
+    catalog_sha: str,
+    signals: Sequence[str] = (),
+    workspace_dir: Optional[Path] = None,
+    candidate_skills: Optional[Sequence[Dict[str, Any]]] = None,
+    max_items: int = 8,
+    cap_bytes: int = 65536,
+    ttl_s: int = 600,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Bounded outline prefetch driven by workspace/repo context signals, cached persistently in sf3_cache."""
+    ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    eff_signals = list(dict.fromkeys([*(str(s).strip().lower() for s in signals if str(s).strip()), *detect_workspace_signals(workspace_dir)]))
+    active_catalog = store.get_active_catalog()
+    skills_by_name = {s["name"]: s for s in db.list_all_skills(include_embeddings=False)}
+
+    scored_reqs: List[Dict[str, Any]] = []
+    outline_payloads: Dict[str, Dict[str, Any]] = {}
+
+    # Seed priority scores from explicit candidate_skills if provided
+    cand_boost = {
+        str(c.get("skill") or c.get("name")): float(c.get("score", 0.5))
+        for c in (candidate_skills or [])
+        if c.get("skill") or c.get("name")
+    }
+
+    for crec in active_catalog:
+        sname = str(crec["skill"])
+        ver = int(crec["version"])
+        pkg_sha = str(crec["package_sha"]).lower()
+        srow = skills_by_name.get(sname) or {}
+        hay = f"{sname} {srow.get('description', '')} {srow.get('tags', '')} {' '.join(crec['manifest'].get('capabilities') or [])}".lower()
+        sig_hits = sum(1 for sig in eff_signals if sig in hay)
+        base_score = cand_boost.get(sname, 0.0) + (0.25 * sig_hits)
+        if base_score <= 0.0 and eff_signals:
+            continue
+        if base_score <= 0.0 and not eff_signals and not cand_boost:
+            base_score = 0.10
+
+        secs = crec["manifest"].get("sections") or []
+        cpath = Path(str(srow.get("canonical_path") or crec.get("object_ref") or ""))
+        pkg_root = cpath.parent if cpath.is_file() else None
+        outline_text = build_skill_outline_markdown(
+            skill=sname,
+            version=ver,
+            parsed_secs=secs,
+            pkg_root=pkg_root,
+            files_meta=crec["manifest"].get("files") or (),
+        )
+        b_size = len(outline_text.encode("utf-8"))
+
+        scored_reqs.append(
+            {
+                "skill": sname,
+                "approved": True,
+                "kind": "outline",
+                "bytes": max(1, b_size),
+                "score": round(base_score, 4),
+            }
+        )
+        outline_payloads[sname] = {
+            "skill": sname,
+            "version": ver,
+            "package_sha": pkg_sha,
+            "outline": outline_text,
+            "tokens": max(1, len(outline_text) // 4),
+        }
+
+    plan = predictive_prefetch_v3(
+        workspace=workspace,
+        budget_bytes=cap_bytes,
+        max_items=max_items,
+        requests=scored_reqs,
+        cap_bytes=cap_bytes,
+    )
+
+    cached_count = 0
+    for sname in plan["prefetched"]:
+        payload = outline_payloads.get(sname)
+        if not payload:
+            continue
+        key = build_outline_cache_key(sname, payload["version"], payload["package_sha"])
+        store.cache_put(
+            namespace="section",
+            scope=workspace,
+            key=key,
+            policy_sha=policy_sha,
+            catalog_sha=catalog_sha,
+            value=payload,
+            ttl_s=ttl_s,
+            max_entries=256,
+            now_ms=ts_ms,
+        )
+        cached_count += 1
+
+    return {
+        "workspace": workspace,
+        "signals": eff_signals,
+        "prefetched": plan["prefetched"],
+        "bytes_loaded": plan["bytes_loaded"],
+        "cached_entries": cached_count,
+    }
+
+
+class PersistentQueryCache:
+    """SQLite-backed query & metadata cache over sf3_cache that survives MCP server restarts."""
+
+    def __init__(self, store: V3Store, *, default_ttl_s: int = 300, max_entries: int = 256) -> None:
+        self.store = store
+        self.default_ttl_s = max(1, int(default_ttl_s))
+        self.max_entries = max(16, int(max_entries))
+
+    def make_key(self, payload: Dict[str, Any], *, policy_sha: str, catalog_sha: str) -> str:
+        return canonical_sha256({**payload, "policy_sha": policy_sha, "catalog_sha": catalog_sha})
+
+    def get(
+        self,
+        *,
+        namespace: str,
+        scope: str,
+        payload: Dict[str, Any],
+        policy_sha: str,
+        catalog_sha: str,
+        now_ms: Optional[int] = None,
+    ) -> Optional[Any]:
+        key = self.make_key(payload, policy_sha=policy_sha, catalog_sha=catalog_sha)
+        return self.store.cache_get(
+            namespace=namespace,
+            scope=scope,
+            key=key,
+            policy_sha=policy_sha,
+            catalog_sha=catalog_sha,
+            now_ms=now_ms,
+        )
+
+    def put(
+        self,
+        *,
+        namespace: str,
+        scope: str,
+        payload: Dict[str, Any],
+        policy_sha: str,
+        catalog_sha: str,
+        value: Any,
+        ttl_s: Optional[int] = None,
+        now_ms: Optional[int] = None,
+    ) -> str:
+        key = self.make_key(payload, policy_sha=policy_sha, catalog_sha=catalog_sha)
+        self.store.cache_put(
+            namespace=namespace,
+            scope=scope,
+            key=key,
+            policy_sha=policy_sha,
+            catalog_sha=catalog_sha,
+            value=value,
+            ttl_s=int(ttl_s if ttl_s is not None else self.default_ttl_s),
+            max_entries=self.max_entries,
+            now_ms=now_ms,
+        )
+        return key

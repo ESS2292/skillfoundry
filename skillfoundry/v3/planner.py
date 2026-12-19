@@ -14,17 +14,37 @@ from skillfoundry.db import FoundryDB
 from skillfoundry.discovery import discover_skills
 from skillfoundry.judge import judge_candidates
 from skillfoundry.retrieval import cosine_similarity
+from skillfoundry.v3.composer import compose_skill_sequence
 from skillfoundry.v3.decompose import DecomposedTask, SubtaskSpec, decompose_task, extract_capability_tokens
+from skillfoundry.v3.expansion import create_rich_skill_package_v3, selective_discover_v3
 from skillfoundry.v3.flags import compute_catalog_sha, compute_policy_sha, get_v3_flags
 from skillfoundry.v3.graph import resolve_skill_dependencies
 from skillfoundry.v3.identity import canonical_sha256, parse_markdown_sections, sanitize_identifier
 from skillfoundry.v3.migrate import backfill_v2_registry
+from skillfoundry.v3.performance import PersistentQueryCache, prefetch_for_workspace_context
 from skillfoundry.v3.ranking import compute_expected_rank_score
 from skillfoundry.v3.reader import select_sections_within_budget
 from skillfoundry.v3.store import V3Store
 
 
-_CATALOG_MEM_CACHE: Dict[str, Tuple[Tuple[Any, ...], List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]] = {}
+_CATALOG_MEM_CACHE: Dict[
+    str,
+    Tuple[
+        Tuple[Any, ...],
+        str,
+        List[Dict[str, Any]],
+        Dict[str, Dict[str, Any]],
+        List[Dict[str, Any]],
+    ],
+] = {}
+
+
+def invalidate_catalog_cache(db_path: Optional[Path] = None) -> None:
+    """Invalidate incremental in-memory catalog & catalog_sha cache on writes/reindexes."""
+    if db_path is None:
+        _CATALOG_MEM_CACHE.clear()
+    else:
+        _CATALOG_MEM_CACHE.pop(str(Path(db_path)), None)
 
 
 def _load_stamped_catalog_and_skills(
@@ -32,8 +52,8 @@ def _load_stamped_catalog_and_skills(
     store: V3Store,
     cfg: FoundryConfig,
     ts_ms: int,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    """Load active v3 catalog, unpacked v2 embeddings, and graph edges with automatic SQLite stamp invalidation."""
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Load active v3 catalog, unpacked v2 embeddings, graph edges, and incrementally cached catalog_sha."""
     db_key = str(db.db_path)
     with db._connect() as conn:
         s_stamp = conn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0), COALESCE(SUM(dim), 0) FROM skills").fetchone()
@@ -54,15 +74,42 @@ def _load_stamped_catalog_and_skills(
     stamp = (int(s_stamp[0]), float(s_stamp[1]), int(s_stamp[2]), int(h_stamp[0]), int(h_stamp[1]), int(h_stamp[2]), int(e_stamp[0]))
     cached = _CATALOG_MEM_CACHE.get(db_key)
     if cached is not None and cached[0] == stamp:
-        return cached[1], cached[2], cached[3]
+        return cached[2], cached[3], cached[4], cached[1]
 
     active_catalog = store.get_active_catalog()
     skills_by_name = {s["name"]: s for s in db.list_all_skills(include_embeddings=True)}
     edges = store.get_edges_for_catalog()
+
+    # Check persistent SQLite stamped catalog_sha so MCP restarts avoid re-hashing every manifest
+    stamp_key = f"catalog_sha:{canonical_sha256({'stamp': list(stamp)})}"
+    persisted = store.cache_get(
+        namespace="section",
+        scope="__catalog_meta__",
+        key=stamp_key,
+        policy_sha="meta",
+        catalog_sha="meta",
+        now_ms=ts_ms,
+    )
+    if isinstance(persisted, dict) and isinstance(persisted.get("catalog_sha"), str) and len(persisted["catalog_sha"]) == 64:
+        catalog_sha = persisted["catalog_sha"]
+    else:
+        catalog_sha = compute_catalog_sha(active_catalog)
+        store.cache_put(
+            namespace="section",
+            scope="__catalog_meta__",
+            key=stamp_key,
+            policy_sha="meta",
+            catalog_sha="meta",
+            value={"catalog_sha": catalog_sha, "active_count": len(active_catalog)},
+            ttl_s=86400,
+            max_entries=64,
+            now_ms=ts_ms,
+        )
+
     if len(_CATALOG_MEM_CACHE) > 8:
         _CATALOG_MEM_CACHE.clear()
-    _CATALOG_MEM_CACHE[db_key] = (stamp, active_catalog, skills_by_name, edges)
-    return active_catalog, skills_by_name, edges
+    _CATALOG_MEM_CACHE[db_key] = (stamp, catalog_sha, active_catalog, skills_by_name, edges)
+    return active_catalog, skills_by_name, edges, catalog_sha
 
 
 _FORMAT_AND_TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
@@ -373,11 +420,17 @@ def execute_plan_v3(
     if existing_resp is not None:
         return existing_resp
 
-    # 2. Ensure v3 active catalog is synchronized with active v2 index (with stamp-validated in-memory cache)
-    active_catalog, cached_skills_by_name, cached_edges = _load_stamped_catalog_and_skills(db, store, cfg, ts_ms)
+    # 2. Ensure v3 active catalog is synchronized with active v2 index (with stamp-validated incremental catalog_sha cache)
+    active_catalog, cached_skills_by_name, cached_edges, catalog_sha = _load_stamped_catalog_and_skills(
+        db, store, cfg, ts_ms
+    )
 
     policy_sha = compute_policy_sha(cfg, flags)
-    catalog_sha = compute_catalog_sha(active_catalog)
+    qcache = PersistentQueryCache(
+        store,
+        default_ttl_s=int(flags.get("cache_ttl_s", 300)),
+        max_entries=int(flags.get("cache_entries", 256)),
+    )
     decision_id = f"dec-{hashlib.sha256(f'{workspace}|{harness}|{request_id}|{input_sha}'.encode('utf-8')).hexdigest()[:16]}"
 
     def _finalize(
@@ -470,18 +523,32 @@ def execute_plan_v3(
             now_ms=ts_ms,
         )
         if cacheable and flags.get("cache"):
-            cache_key = canonical_sha256({**input_payload, "policy_sha": policy_sha, "catalog_sha": catalog_sha})
-            store.cache_put(
+            qcache.put(
                 namespace="decision",
                 scope=workspace,
-                key=cache_key,
+                payload=input_payload,
                 policy_sha=policy_sha,
                 catalog_sha=catalog_sha,
                 value=resp["data"],
-                ttl_s=int(flags.get("cache_ttl_s", 300)),
-                max_entries=int(flags.get("cache_entries", 256)),
                 now_ms=ts_ms,
             )
+        if flags.get("prefetch") and (plan or all_candidates):
+            try:
+                prefetch_for_workspace_context(
+                    db,
+                    store,
+                    cfg,
+                    workspace=workspace,
+                    policy_sha=policy_sha,
+                    catalog_sha=catalog_sha,
+                    signals=extract_capability_tokens(intent)[:6],
+                    candidate_skills=list(plan) + list(all_candidates[:4]),
+                    max_items=6,
+                    cap_bytes=int(flags.get("prefetch_cap_bytes", 65536)),
+                    now_ms=ts_ms,
+                )
+            except Exception:
+                pass
         return saved
 
     catalog_by_name = {str(r["skill"]): r for r in active_catalog}
@@ -529,13 +596,12 @@ def execute_plan_v3(
             judge_state="bypassed",
         )
 
-    # 4. Check decision cache when enabled (U17)
+    # 4. Check persistent SQLite decision cache when enabled (U17; survives MCP restarts!)
     if flags.get("cache"):
-        cache_key = canonical_sha256({**input_payload, "policy_sha": policy_sha, "catalog_sha": catalog_sha})
-        cached_data = store.cache_get(
+        cached_data = qcache.get(
             namespace="decision",
             scope=workspace,
-            key=cache_key,
+            payload=input_payload,
             policy_sha=policy_sha,
             catalog_sha=catalog_sha,
             now_ms=ts_ms,
@@ -750,6 +816,74 @@ def execute_plan_v3(
                 judge_state="bypassed",
             )
 
+        # Verify I/O handoff contracts via v3.composer.compose_skill_sequence whenever chosen skills declare explicit inputs/outputs
+        declared_io = any(
+            bool((catalog_by_name[sn]["manifest"].get("inputs") or []))
+            for sn in dep_res.skills
+            if sn in catalog_by_name
+        )
+        if declared_io and len(dep_res.skills) >= 2:
+            step_cov_map = {st["skill"]: list(st.get("covers") or []) for st in chosen_steps}
+            composer_items: List[Dict[str, Any]] = []
+            mand_ids: List[str] = []
+            for idx_s, sn in enumerate(dep_res.skills):
+                crec = catalog_by_name[sn]
+                m = crec["manifest"]
+                cov_ids = step_cov_map.get(sn) or [f"step-{idx_s + 1}"]
+                for cid in cov_ids:
+                    if cid not in mand_ids:
+                        mand_ids.append(cid)
+                composer_items.append(
+                    {
+                        "skill": sn,
+                        "approved": True,
+                        "compatible": True,
+                        "provides": cov_ids,
+                        "inputs": list(m.get("inputs") or []),
+                        "outputs": list(m.get("outputs") or []),
+                        "requires": [e["skill"] for e in (m.get("edges") or []) if e.get("relation") == "requires"],
+                        "conflicts": [e["skill"] for e in (m.get("edges") or []) if e.get("relation") == "conflicts"],
+                        "tokens": int(skills_by_name.get(sn, {}).get("token_est") or 1),
+                    }
+                )
+            # Supply first skill's explicit inputs as initial user artifacts if present so downstream handoffs are strictly verified
+            first_inputs = list(catalog_by_name[dep_res.skills[0]]["manifest"].get("inputs") or [])
+            initial_art = first_inputs[0] if len(first_inputs) == 1 else None
+            # Only enforce strict handoff block when downstream steps require inputs that are neither initial nor produced upstream
+            handoff_res = compose_skill_sequence(
+                composer_items,
+                mandatory=mand_ids,
+                initial_input=initial_art,
+                budget=token_budget,
+                max_skills=max_skills,
+                max_search_states=int(flags.get("max_search_states", 512)),
+                edges=edges,
+            )
+            if handoff_res["action"] == "block" and handoff_res.get("reason") == "handoff":
+                # Check if any downstream skill explicitly specifies an input incompatible with upstream outputs
+                produced: set[str] = set(first_inputs)
+                incompatible_handoff = False
+                for sn in dep_res.skills:
+                    m = catalog_by_name[sn]["manifest"]
+                    req_in = {str(x).lower() for x in (m.get("inputs") or [])}
+                    out_set = {str(x).lower() for x in (m.get("outputs") or [])}
+                    if req_in and not (req_in <= produced):
+                        incompatible_handoff = True
+                        break
+                    produced |= out_set
+                if incompatible_handoff:
+                    return _finalize(
+                        action="block",
+                        reason="handoff",
+                        plan=[],
+                        missing=missing_reqs,
+                        top3=overall_top3,
+                        confidence=None,
+                        judge_state="bypassed",
+                    )
+            elif handoff_res["action"] in ("select", "compose") and handoff_res.get("skills"):
+                dep_res.skills = list(handoff_res["skills"])
+
         # Rebuild ordered plan if prerequisite skills were prepended by graph resolution
         by_step_skill = {st["skill"]: st for st in chosen_steps}
         final_plan: List[Dict[str, Any]] = []
@@ -925,13 +1059,40 @@ def execute_plan_v3(
             all_candidates=ranked,
         )
 
-    # 7. Optional stage-only Discovery (U05) or Creation (U08) when explicitly permitted -> action='pending'
+    # 7. Optional stage-only Discovery (U05 via v3.expansion) or Creation (U08 via v3.expansion) -> action='pending'
     missing_list = [sub0.id] if has_explicit_reqs else []
     if allow_discover and not offline:
-        dres = discover_skills(db, client, cfg, intent, limit=3, offline=offline, skip_if_local_hit=False)
+        dres = discover_skills(db, client, cfg, intent, limit=5, offline=offline, skip_if_local_hit=False)
         eligible_ext = [c for c in dres.candidates if not c.get("already_in_vault")]
         if eligible_ext:
-            acq = acquire_candidate(db, cfg, eligible_ext[0]["id"], promote=False, ollama_client=client)
+            # Score discovered external candidates via v3.expansion.selective_discover_v3 (usefulness 88% > popularity 12%)
+            approved_srcs = [str(c.get("source_id") or "external") for c in eligible_ext]
+            reg_entries = [
+                {
+                    "source": str(c.get("source_id") or "external"),
+                    "skill": str(c.get("name") or c.get("id")),
+                    "description": str(c.get("description") or ""),
+                    "stars": int(c.get("stars") or 0),
+                }
+                for c in eligible_ext
+            ]
+            sel_disc = selective_discover_v3(
+                intent=intent,
+                mandatory=[sub0.output] if has_explicit_reqs else [],
+                catalog=[],
+                discovery_allowed=True,
+                offline=offline,
+                approved_sources=approved_srcs,
+                registry_entries=reg_entries,
+            )
+            chosen_ext = eligible_ext[0]
+            if sel_disc.get("candidates"):
+                top_name = sel_disc["candidates"][0]
+                chosen_ext = next(
+                    (c for c in eligible_ext if str(c.get("name") or c.get("id")) == top_name),
+                    eligible_ext[0],
+                )
+            acq = acquire_candidate(db, cfg, chosen_ext["id"], promote=False, ollama_client=client)
             if acq.status in ("STAGED", "PENDING_REVIEW") and acq.run_id:
                 return _finalize(
                     action="pending",
@@ -946,6 +1107,29 @@ def execute_plan_v3(
                 )
 
     if allow_create:
+        if flags.get("creation"):
+            slug = sanitize_identifier("-".join(extract_capability_tokens(intent)[:4]) or "custom-skill", fallback="custom-skill")
+            v3_cr = create_rich_skill_package_v3(
+                db,
+                cfg,
+                intent=intent,
+                skill_name=slug,
+                creation_allowed=True,
+                catalog=active_catalog,
+                requirements=[sub0.text] if has_explicit_reqs else None,
+            )
+            if v3_cr.get("status") == "staged" and v3_cr.get("run_id"):
+                return _finalize(
+                    action="pending",
+                    reason=f"staged_created_v3_candidate:{v3_cr['skill']}",
+                    plan=[],
+                    missing=missing_list,
+                    top3=top3,
+                    confidence=None,
+                    judge_state=judge_state,
+                    review_ref=str(v3_cr["run_id"]),
+                    all_candidates=ranked,
+                )
         cr = create_skill(
             db,
             cfg,

@@ -941,8 +941,9 @@ class ReadInputV3(BaseModel):
     skill: str = Field(..., min_length=1, max_length=200)
     version: int = Field(..., ge=1)
     package_sha: str = Field(..., pattern=r"^[a-f0-9]{64}$")
-    mode: Literal["full", "outline", "section"]
+    mode: Literal["full", "outline", "section", "file"]
     section: Optional[str] = Field(...)
+    file: Optional[str] = Field(default=None, max_length=256)
     remaining_tokens: int = Field(..., ge=1, le=30000)
 
 

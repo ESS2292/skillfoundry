@@ -21,6 +21,7 @@ from skillfoundry.policy import (
     validate_relative_package_path,
     validate_safe_skill_name,
 )
+from skillfoundry.semver_docs import append_changelog_text, generate_skill_card_md
 from skillfoundry.v3.composer import compose_skill_sequence
 from skillfoundry.v3.decompose import extract_capability_tokens
 from skillfoundry.v3.identity import (
@@ -29,6 +30,7 @@ from skillfoundry.v3.identity import (
     parse_markdown_sections,
 )
 from skillfoundry.v3.ranking import rank_eligible_candidates
+from skillfoundry.v3.trust import verify_package_trust
 
 _HARDCODED_ABS_PATH_RE = re.compile(r"(?i)(?:[A-Z]:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
 _REF_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -277,6 +279,28 @@ def create_rich_skill_package_v3(
                 "stage_writes": 0,
             }
 
+    # Attach generated SKILL_CARD.md and initial semver 1.0.0 CHANGELOG.md if not already supplied
+    if "SKILL_CARD.md" not in rel_map:
+        card_text = generate_skill_card_md(
+            skill_md_text,
+            skill_name=safe_name,
+            semver="1.0.0",
+            package_files=list(rel_map.keys()) + ["SKILL_CARD.md", "CHANGELOG.md"],
+        )
+        rel_map["SKILL_CARD.md"] = card_text
+        normalized_entries.append(("SKILL_CARD.md", card_text.encode("utf-8")))
+    if "CHANGELOG.md" not in rel_map:
+        cl_text = append_changelog_text(
+            "",
+            skill_name=safe_name,
+            semver_after="1.0.0",
+            bump_type="minor",
+            change_type="create_skill_v3",
+            summary=f"Created rich v3 skill package for '{intent[:120]}'",
+        )
+        rel_map["CHANGELOG.md"] = cl_text
+        normalized_entries.append(("CHANGELOG.md", cl_text.encode("utf-8")))
+
     pkg_sha, entry_sha, files_meta = compute_package_digests(normalized_entries)
     sections = parse_markdown_sections(skill_md_text)
     v3_manifest = build_and_validate_manifest(
@@ -292,9 +316,41 @@ def create_rich_skill_package_v3(
         capabilities=extract_capability_tokens(f"{safe_name} {intent}"),
     )
 
-    # Materialize verified candidate strictly into staging (active=False, live_writes=0)
+    # Quarantine-first trust & security verification before staging
     uniq = hashlib.sha256(f"{safe_name}|{pkg_sha}|{time.time_ns()}|{os.getpid()}".encode("utf-8")).hexdigest()[:8]
     run_id = time.strftime("create-v3-%Y%m%d-%H%M%S") + f"-{uniq}"
+    q_dir = cfg.quarantine_path / run_id / safe_name
+    q_dir.mkdir(parents=True, exist_ok=True)
+    for safe_rel, raw_bytes in normalized_entries:
+        q_dst = ensure_contained_path(q_dir, q_dir / Path(*safe_rel.split("/")))
+        q_dst.parent.mkdir(parents=True, exist_ok=True)
+        q_dst.write_bytes(raw_bytes)
+
+    trust_res = verify_package_trust(
+        skill=safe_name,
+        revision=f"sha256:{pkg_sha}",
+        package_sha=pkg_sha,
+        observed_sha=pkg_sha,
+        package_dir=q_dir,
+        license_name="MIT",
+        allowed_licenses=cfg.acquisition_allowed_licenses,
+        blocked_licenses=cfg.acquisition_blocked_licenses,
+        quarantined=True,
+        provenance_verified=True,
+        dependencies_passed=True,
+        sandbox_passed=True,
+        cfg=cfg,
+    )
+    if not trust_res.eligible_for_review:
+        return {
+            "status": "rejected",
+            "active": False,
+            "reason": f"trust:{trust_res.reason}",
+            "issues": trust_res.issues,
+            "stage_writes": 0,
+        }
+
+    # Materialize verified candidate strictly into staging (active=False, live_writes=0)
     stage_dir = cfg.staging_path / run_id
     pkg_dir = stage_dir / "packages" / safe_name
     pkg_dir.mkdir(parents=True, exist_ok=True)

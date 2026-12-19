@@ -225,7 +225,7 @@ class FoundryConfig:
 
         data: Dict[str, Any] = {}
         if cfg_path.exists():
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 valid = set(cls.__dataclass_fields__.keys())
                 data = {k: v for k, v in raw.items() if k in valid}

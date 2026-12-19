@@ -215,6 +215,16 @@ class V3Store:
                 out.append(d)
             return out
 
+    def update_revision_manifest(self, *, skill: str, version: int, manifest: Dict[str, Any]) -> bool:
+        """Update enriched metadata inside sf3_revisions.manifest_json without altering immutable package_sha."""
+        manifest_str = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE sf3_revisions SET manifest_json = ? WHERE skill = ? AND version = ?",
+                (manifest_str, skill, int(version)),
+            )
+            return int(cur.rowcount) > 0
+
     # ── Decisions, Items, Results, Lessons (302_decisions.sql) ────────────────
 
     def get_existing_decision_by_request(
@@ -624,6 +634,222 @@ class V3Store:
                 ),
             )
             return approval_id
+
+    def get_evaluation(self, evaluation_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM sf3_evaluations WHERE id = ?", (evaluation_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["hard_checks"] = json.loads(d.pop("hard_checks_json") or "{}")
+            return d
+
+    def list_evaluations(
+        self,
+        *,
+        status: Optional[str] = None,
+        workspace: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        args: List[Any] = []
+        if status:
+            clauses.append("status = ?")
+            args.append(status)
+        if workspace:
+            clauses.append("scope = ?")
+            args.append(workspace)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM sf3_evaluations {where} ORDER BY started_ms ASC, id ASC LIMIT ?",
+                tuple(args),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["hard_checks"] = json.loads(d.pop("hard_checks_json") or "{}")
+                out.append(d)
+            return out
+
+    def claim_queued_evaluations(
+        self,
+        *,
+        limit: int = 10,
+        workspace: Optional[str] = None,
+        now_ms: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically claim up to `limit` queued sf3_evaluations rows, transitioning them to 'running'."""
+        ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self._connect() as conn:
+            if workspace:
+                rows = conn.execute(
+                    "SELECT * FROM sf3_evaluations WHERE status = 'queued' AND scope = ? ORDER BY started_ms ASC, id ASC LIMIT ?",
+                    (workspace, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sf3_evaluations WHERE status = 'queued' ORDER BY started_ms ASC, id ASC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            claimed: List[Dict[str, Any]] = []
+            for r in rows:
+                cur = conn.execute(
+                    "UPDATE sf3_evaluations SET status = 'running', started_ms = COALESCE(started_ms, ?) WHERE id = ? AND status = 'queued'",
+                    (ts_ms, r["id"]),
+                )
+                if cur.rowcount == 1:
+                    d = dict(r)
+                    d["status"] = "running"
+                    d["hard_checks"] = json.loads(d.pop("hard_checks_json") or "{}")
+                    claimed.append(d)
+            return claimed
+
+    def list_trials(self, evaluation_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sf3_trials WHERE evaluation = ? ORDER BY case_id ASC, arm ASC, repeat ASC",
+                (evaluation_id,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+                out.append(d)
+            return out
+
+    def list_approvals(
+        self,
+        *,
+        skill: Optional[str] = None,
+        scope: Optional[str] = None,
+        include_revoked: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        args: List[Any] = []
+        if skill:
+            clauses.append("skill = ?")
+            args.append(skill)
+        if scope:
+            clauses.append("scope = ?")
+            args.append(scope)
+        if not include_revoked:
+            clauses.append("revoked_ms IS NULL")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM sf3_approvals {where} ORDER BY issued_ms DESC LIMIT ?",
+                tuple(args),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def revoke_approval(self, approval_id: str, *, now_ms: Optional[int] = None) -> bool:
+        ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE sf3_approvals SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL",
+                (ts_ms, approval_id),
+            )
+            return int(cur.rowcount) > 0
+
+    def list_operations(self, *, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT o.*, r.receipt_sha, r.finished_ms AS receipt_finished_ms
+                FROM sf3_operations o
+                LEFT JOIN sf3_receipts r ON r.operation = o.id
+                ORDER BY o.updated_ms DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_events(
+        self,
+        *,
+        scope: Optional[str] = None,
+        event_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        args: List[Any] = []
+        if scope:
+            clauses.append("scope = ?")
+            args.append(scope)
+        if event_type:
+            clauses.append("event_type = ?")
+            args.append(event_type)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM sf3_events {where} ORDER BY seq DESC LIMIT ?",
+                tuple(args),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                out.append(d)
+            return out
+
+    def list_lessons(self, *, workspace: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if workspace:
+                rows = conn.execute(
+                    "SELECT * FROM sf3_lessons WHERE workspace = ? ORDER BY created_ms DESC LIMIT ?",
+                    (workspace, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sf3_lessons ORDER BY created_ms DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["redacted"] = json.loads(d.pop("redacted_json") or "{}")
+                out.append(d)
+            return out
+
+    def list_results_for_workspace(self, workspace: str, *, limit: int = 500) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.id, r.decision, r.skill, r.disposition, r.cause, r.verified, r.latency_ms, r.tokens,
+                       r.created_ms, d.workspace, d.actor, d.model
+                FROM sf3_results r
+                JOIN sf3_decisions d ON d.id = r.decision
+                WHERE d.workspace = ?
+                ORDER BY r.created_ms DESC
+                LIMIT ?
+                """,
+                (workspace, max(1, int(limit))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_composed_decision_chains(self, *, limit: int = 200) -> List[List[str]]:
+        """Return ordered chosen skill sequences from recorded multi-skill decisions."""
+        with self._connect() as conn:
+            drows = conn.execute(
+                "SELECT id FROM sf3_decisions WHERE action = 'compose' ORDER BY created_ms DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            chains: List[List[str]] = []
+            for dr in drows:
+                irows = conn.execute(
+                    "SELECT skill FROM sf3_items WHERE decision = ? AND chosen = 1 ORDER BY ordinal ASC",
+                    (dr["id"],),
+                ).fetchall()
+                seq = [str(ir["skill"]) for ir in irows]
+                if len(seq) >= 2:
+                    chains.append(seq)
+            return chains
 
     # ── Cache & Events & Status & Metrics (304_operations.sql) ────────────────
 

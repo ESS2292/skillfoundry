@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -13,8 +14,11 @@ from typing import Any, Dict, List, Optional, Protocol
 from skillfoundry.config import FoundryConfig
 from skillfoundry.db import FoundryDB
 from skillfoundry.judge import _extract_json_object
-from skillfoundry.policy import validate_safe_skill_name
+from skillfoundry.policy import ensure_contained_path, scan_file_content, validate_safe_skill_name
 from skillfoundry.promoter import promote_staged_package
+from skillfoundry.semver_docs import append_changelog_text, generate_skill_card_md
+from skillfoundry.v3.identity import compute_dir_digests
+from skillfoundry.v3.trust import verify_package_trust
 from skillfoundry.validation import ValidationReport, validate_skill_package
 
 
@@ -171,30 +175,77 @@ def create_skill(
 
     uniq = hashlib.sha256(f"{sname}|{time.time_ns()}|{os.getpid()}".encode("utf-8")).hexdigest()[:8]
     run_id = time.strftime("create-%Y%m%d-%H%M%S") + f"-{uniq}"
-    stage_dir = cfg.staging_path / run_id
-    pkg_dir = stage_dir / "packages" / sname
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    skill_md_path = pkg_dir / "SKILL.md"
-    skill_md_path.write_text(skill_md_text, encoding="utf-8")
 
-    # Validate before staging manifest / promotion! Failed candidates NEVER activate.
+    # 1. Materialize & scan strictly in QUARANTINE first (never stage unverified content!)
+    q_pkg_dir = cfg.quarantine_path / run_id / sname
+    q_pkg_dir.mkdir(parents=True, exist_ok=True)
+    q_skill_md = q_pkg_dir / "SKILL.md"
+    q_skill_md.write_text(skill_md_text, encoding="utf-8")
+
+    # Generate concise human-readable SKILL_CARD.md and initial semver 1.0.0 CHANGELOG.md
+    card_md = generate_skill_card_md(
+        skill_md_text,
+        skill_name=sname,
+        semver="1.0.0",
+        package_files=["SKILL.md", "SKILL_CARD.md", "CHANGELOG.md"],
+    )
+    (q_pkg_dir / "SKILL_CARD.md").write_text(card_md, encoding="utf-8")
+    init_sha = hashlib.sha256(q_skill_md.read_bytes()).hexdigest()
+    changelog_md = append_changelog_text(
+        "",
+        skill_name=sname,
+        semver_after="1.0.0",
+        bump_type="minor",
+        change_type="create_skill",
+        summary=f"Initial skill creation for: {intent[:200]}",
+        sha256=init_sha,
+    )
+    (q_pkg_dir / "CHANGELOG.md").write_text(changelog_md, encoding="utf-8")
+
+    # Quarantine security & trust verification gate before staging
+    q_pkg_sha, _, q_files_meta = compute_dir_digests(q_pkg_dir)
+    trust_res = verify_package_trust(
+        skill=sname,
+        revision=f"sha256:{q_pkg_sha}",
+        package_sha=q_pkg_sha,
+        observed_sha=q_pkg_sha,
+        package_dir=q_pkg_dir,
+        license_name="MIT",
+        allowed_licenses=cfg.acquisition_allowed_licenses,
+        blocked_licenses=cfg.acquisition_blocked_licenses,
+        quarantined=True,
+        provenance_verified=True,
+        dependencies_passed=True,
+        sandbox_passed=True,
+        cfg=cfg,
+    )
+
+    # Validate before copying to staging / promotion! Failed candidates NEVER activate or get a staging manifest.
     val: ValidationReport = validate_skill_package(
         db,
         cfg,
-        pkg_dir,
+        q_pkg_dir,
         target_type="created",
         client=client,
         run_behavioral=run_behavioral,
         eval_prompts=eval_prompts,
     )
+    if not trust_res.eligible_for_review:
+        val.passed = False
+        val.security_ok = False
+        for issue in trust_res.issues:
+            if issue not in val.issues:
+                val.issues.append(f"[quarantine:{trust_res.reason}] {issue}")
 
-    skill_bytes = skill_md_path.read_bytes()
+    stage_dir = cfg.staging_path / run_id
+    skill_bytes = q_skill_md.read_bytes()
     skill_sha = hashlib.sha256(skill_bytes).hexdigest()
     provenance_doc = {
         "skill_name": val.target_name or sname,
         "origin_type": "locally_created",
         "intent": intent,
         "license": "MIT",
+        "semver": "1.0.0",
         "package_sha256": val.package_sha256,
         "validation_passed": val.passed,
         "baseline_score": val.baseline_score,
@@ -203,6 +254,15 @@ def create_skill(
     }
 
     if val.passed:
+        pkg_dir = stage_dir / "packages" / sname
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        for fmeta in q_files_meta:
+            rel = fmeta["path"]
+            src_f = ensure_contained_path(q_pkg_dir, q_pkg_dir / Path(*rel.split("/")))
+            dst_f = ensure_contained_path(pkg_dir, pkg_dir / Path(*rel.split("/")))
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_f, dst_f)
+
         (stage_dir / f"PROVENANCE.{val.target_name}.json").write_text(
             json.dumps(provenance_doc, indent=2) + "\n", encoding="utf-8"
         )
@@ -222,7 +282,9 @@ def create_skill(
                     "sha256": skill_sha,
                     "live_sha256": "",
                     "package_sha256": val.package_sha256,
-                    "files": [{"path": "SKILL.md", "bytes": len(skill_bytes), "sha256": skill_sha}],
+                    "semver_after": "1.0.0",
+                    "bump_type": "minor",
+                    "files": q_files_meta,
                     "provenance": provenance_doc,
                     "requires_review": False,
                     "reason": f"Created & validated (baseline={val.baseline_score:.2f} -> candidate={val.candidate_score:.2f})",

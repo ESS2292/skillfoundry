@@ -21,6 +21,31 @@ BINARY_EXEC_EXTS = frozenset(
     {".exe", ".dll", ".msi", ".com", ".scr", ".pif", ".cpl", ".sys", ".so", ".dylib", ".bin", ".jar", ".wasm"}
 )
 SCRIPT_EXTS = frozenset({".py", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl"})
+SAFE_MULTIMODAL_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".mp3", ".wav", ".ogg", ".m4a"})
+
+
+def _matches_multimodal_magic(ext: str, raw_bytes: bytes) -> bool:
+    """Verify binary header magic bytes for safe multimodal assets (blocks disguised executables)."""
+    head = raw_bytes[:16]
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    if ext == ".pdf":
+        return head.startswith(b"%PDF-")
+    if ext == ".wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == ".ogg":
+        return head.startswith(b"OggS")
+    if ext == ".mp3":
+        return head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == ".m4a":
+        return len(head) >= 8 and head[4:8] == b"ftyp"
+    return False
 
 _DANGEROUS_PAYLOAD_PATTERNS: List[tuple[str, str, re.Pattern[str]]] = [
     ("critical", "pipe_to_shell", re.compile(r"(?i)\b(?:curl|wget|irm|iwr)\b[^\n|]{0,160}\|\s*(?:sh|bash|zsh|pwsh|powershell|iex)\b")),
@@ -109,6 +134,28 @@ def scan_file_content(rel_path: str, raw_bytes: bytes) -> List[PolicyFinding]:
                 severity="critical",
                 code="binary_executable",
                 detail=f"Binary/executable file extension {ext!r} is forbidden in skill packages",
+                file=rel_path,
+            )
+        )
+        return findings
+
+    # Allow verified multimodal assets (images, PDFs, audio) only when magic bytes match; block disguised binary blobs
+    if ext in SAFE_MULTIMODAL_EXTS:
+        if _matches_multimodal_magic(ext, raw_bytes):
+            findings.append(
+                PolicyFinding(
+                    severity="info",
+                    code="multimodal_asset",
+                    detail=f"Verified multimodal asset ({ext}, {len(raw_bytes)} bytes)",
+                    file=rel_path,
+                )
+            )
+            return findings
+        findings.append(
+            PolicyFinding(
+                severity="high",
+                code="binary_content",
+                detail=f"Multimodal file {rel_path} failed magic-byte header check for {ext}",
                 file=rel_path,
             )
         )

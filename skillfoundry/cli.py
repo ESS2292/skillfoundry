@@ -13,10 +13,13 @@ from skillfoundry.auditor import render_audit_markdown, run_audit
 from skillfoundry.bridge import run_foundry_sleep
 from skillfoundry.composition import compose_skills
 from skillfoundry.config import FoundryConfig
+from skillfoundry.consolidation import run_cluster_and_playbook_consolidation
 from skillfoundry.creator import create_skill
+from skillfoundry.dashboard_ui import serve_dashboard
 from skillfoundry.db import FoundryDB
 from skillfoundry.discovery import discover_skills
 from skillfoundry.extraction import extract_lesson
+from skillfoundry.harness_sync import sync_harnesses
 from skillfoundry.indexer import reindex_all
 from skillfoundry.migrator import migrate_to_vault
 from skillfoundry.ollama_client import OllamaClient
@@ -33,6 +36,8 @@ from skillfoundry.retrieval import find_skills
 from skillfoundry.resolver import resolve_task
 from skillfoundry.scorer import render_quality_markdown, score_all_skills
 from skillfoundry.trigger_tuner import tune_triggers
+from skillfoundry.v3.eval_worker import process_evaluation_queue
+from skillfoundry.v3.graph_enricher import enrich_catalog_graph
 from skillfoundry.v3.migrate import backfill_v2_registry
 from skillfoundry.v3.store import V3Store
 from skillfoundry.validation import validate_skill_package
@@ -465,6 +470,88 @@ def _cmd_status_v3(cfg: FoundryConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval_run(cfg: FoundryConfig, args: argparse.Namespace) -> int:
+    db = FoundryDB(cfg.db_file)
+    store = V3Store(cfg.db_file)
+    cases = None
+    if args.cases:
+        cases = json.loads(Path(args.cases).read_text(encoding="utf-8-sig"))
+    rep = process_evaluation_queue(
+        db,
+        store,
+        cfg,
+        workspace=args.workspace or None,
+        limit=args.limit,
+        cases=cases,
+        reviewer=args.reviewer,
+        stage_approval_reviewer=args.approve_as or None,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def _cmd_enrich_graph(cfg: FoundryConfig, args: argparse.Namespace) -> int:
+    db = FoundryDB(cfg.db_file)
+    store = V3Store(cfg.db_file)
+    rep = enrich_catalog_graph(
+        db,
+        store,
+        cfg,
+        dry_run=args.dry_run,
+        similarity_threshold=args.threshold,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def _cmd_cluster_consolidate(cfg: FoundryConfig, args: argparse.Namespace) -> int:
+    db = FoundryDB(cfg.db_file)
+    store = V3Store(cfg.db_file)
+    rep = run_cluster_and_playbook_consolidation(
+        db,
+        store,
+        cfg,
+        threshold=args.threshold,
+        min_chain_occurrences=args.min_chain,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def _cmd_sync_harnesses(cfg: FoundryConfig, args: argparse.Namespace) -> int:
+    db = FoundryDB(cfg.db_file)
+    store = V3Store(cfg.db_file)
+    rep = sync_harnesses(
+        db,
+        store,
+        cfg,
+        lockfile_path=Path(args.lockfile) if args.lockfile else None,
+        hooks_dir=Path(args.hooks_dir) if args.hooks_dir else None,
+        config_paths=[Path(p) for p in args.check_config] if args.check_config else None,
+        verify_only=args.verify_only,
+    )
+    print(json.dumps(rep, indent=2))
+    if args.verify_only and not rep["lockfile"].get("ok", False):
+        return 2
+    return 0
+
+
+def _cmd_dashboard(cfg: FoundryConfig, args: argparse.Namespace) -> int:
+    db = FoundryDB(cfg.db_file)
+    store = V3Store(cfg.db_file)
+    serve_dashboard(
+        db,
+        store,
+        cfg,
+        port=args.port,
+        workspace=args.workspace,
+        read_only=args.read_only,
+        open_browser=args.open,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="skillfoundry", description="SkillFoundry CLI")
     p.add_argument("--config", type=str, default=None, help="Path to config.json")
@@ -611,6 +698,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv3.add_argument("--workspace", type=str, default="default")
     p_sv3.add_argument("--kind", choices=["decision", "evaluation", "operation"], required=True)
     p_sv3.add_argument("--ref", type=str, required=True)
+
+    p_ev = sub.add_parser("eval-run", help="Dequeue sf3_evaluations, run blinded paired trials, finalize stats, and stage approvals")
+    p_ev.add_argument("--workspace", type=str, default=None)
+    p_ev.add_argument("--limit", type=int, default=10)
+    p_ev.add_argument("--cases", type=str, default=None, help="Optional JSON file of paired evaluation cases")
+    p_ev.add_argument("--reviewer", type=str, default="independent-eval-worker")
+    p_ev.add_argument("--approve-as", type=str, default=None, help="Optional human reviewer identity to issue sf3_approvals on pass")
+    p_ev.add_argument("--json", action="store_true")
+
+    p_eg = sub.add_parser("enrich-graph", help="Infer required_tools, I/O, permissions, and sf3_edges across active catalog")
+    p_eg.add_argument("--dry-run", action="store_true")
+    p_eg.add_argument("--threshold", type=float, default=0.88, help="Cosine similarity threshold for alternative edges")
+    p_eg.add_argument("--json", action="store_true")
+
+    p_cc = sub.add_parser("cluster-consolidate", help="Stage router-hub drafts for overlap clusters & composite playbooks from recurring chains")
+    p_cc.add_argument("--threshold", type=float, default=None, help="Override cosine overlap threshold")
+    p_cc.add_argument("--min-chain", type=int, default=2, help="Minimum telemetry occurrences to synthesize a playbook")
+    p_cc.add_argument("--dry-run", action="store_true")
+    p_cc.add_argument("--json", action="store_true")
+
+    p_sh = sub.add_parser("sync-harnesses", help="Generate/verify active-version lockfile, passive hooks, and MCP config health report")
+    p_sh.add_argument("--lockfile", type=str, default=None)
+    p_sh.add_argument("--hooks-dir", type=str, default=None)
+    p_sh.add_argument("--check-config", action="append", default=[], help="Explicit MCP client config path(s) to audit read-only")
+    p_sh.add_argument("--verify-only", action="store_true")
+    p_sh.add_argument("--json", action="store_true")
+
+    p_db = sub.add_parser("dashboard", help="Launch 127.0.0.1-only local Governance & Evidence HTTP dashboard")
+    p_db.add_argument("--port", type=int, default=8765)
+    p_db.add_argument("--workspace", type=str, default="default")
+    p_db.add_argument("--read-only", action="store_true", help="Disable all POST governance actions (read-only preview)")
+    p_db.add_argument("--open", action="store_true", help="Open local dashboard URL in default browser")
     return p
 
 
@@ -657,6 +776,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "migrate-v3": _cmd_migrate_v3,
         "metrics-v3": _cmd_metrics_v3,
         "status-v3": _cmd_status_v3,
+        "eval-run": _cmd_eval_run,
+        "enrich-graph": _cmd_enrich_graph,
+        "cluster-consolidate": _cmd_cluster_consolidate,
+        "sync-harnesses": _cmd_sync_harnesses,
+        "dashboard": _cmd_dashboard,
     }
     return dispatch[args.command](cfg, args)
 

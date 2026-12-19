@@ -26,6 +26,14 @@ from skillfoundry.policy import (
     validate_safe_skill_name,
 )
 from skillfoundry.scorer import build_protected_skill_set
+from skillfoundry.v3.identity import (
+    build_and_validate_manifest,
+    canonical_sha256,
+    compute_dir_digests,
+    parse_markdown_sections,
+)
+from skillfoundry.v3.operations import JournaledOperationManager
+from skillfoundry.v3.store import V3Store
 
 _HARDCODED_ABS_PATH_RE = re.compile(r"(?i)(?:[A-Z]:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
 _REF_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -136,12 +144,141 @@ def _git_head_oid(vault_dir: Path) -> Optional[str]:
     return None
 
 
+def _invalidate_v3_catalog_cache(db_path: Path) -> None:
+    try:
+        from skillfoundry.v3.planner import invalidate_catalog_cache
+
+        invalidate_catalog_cache(db_path)
+    except Exception:
+        pass
+
+
+def _v3_begin_op(
+    db: FoundryDB,
+    *,
+    op_id: str,
+    skill: str,
+    kind: str,
+    target_sha: str,
+    target_version: int,
+    journal_ref: str,
+    before_sha: Optional[str] = None,
+    checkpoint_oid: Optional[str] = None,
+    actor: str = "promoter",
+    scope: str = "default",
+) -> Optional[Tuple[V3Store, JournaledOperationManager]]:
+    """Open a journaled sf3_operations row for any live skill mutation."""
+    try:
+        store = V3Store(db.db_path)
+        head = store.get_head(skill)
+        base_gen = int(head["generation"]) if head else 0
+        mgr = JournaledOperationManager(store)
+        mgr.begin(
+            op_id=op_id,
+            skill=skill,
+            scope=scope,
+            actor=actor,
+            kind=kind,
+            key=op_id,
+            input_sha=canonical_sha256({"op_id": op_id, "skill": skill, "kind": kind, "target_sha": target_sha}),
+            target_sha=target_sha,
+            base_generation=base_gen,
+            target_version=max(1, int(target_version)),
+            journal_ref=journal_ref,
+            before_sha=before_sha,
+            checkpoint_oid=checkpoint_oid,
+        )
+        return store, mgr
+    except Exception:
+        return None
+
+
+def _v3_complete_op_with_revision(
+    v3_ctx: Optional[Tuple[V3Store, JournaledOperationManager]],
+    *,
+    op_id: str,
+    skill: str,
+    version: int,
+    pkg_dir: Path,
+    state: str = "active",
+    origin: str = "revision",
+    license_name: str = "UNKNOWN",
+    oid: Optional[str] = None,
+) -> Optional[str]:
+    """Upsert sf3_revisions + sf3_heads and seal immutable sf3_receipts row."""
+    if v3_ctx is None:
+        return None
+    store, mgr = v3_ctx
+    try:
+        pkg_sha, entry_sha, files_meta = compute_dir_digests(pkg_dir)
+        skill_md = pkg_dir / "SKILL.md"
+        raw_text = skill_md.read_text(encoding="utf-8", errors="replace") if skill_md.is_file() else ""
+        sections = parse_markdown_sections(raw_text)
+        manifest = build_and_validate_manifest(
+            skill=skill,
+            version=max(1, int(version)),
+            entry_sha=entry_sha,
+            package_sha=pkg_sha,
+            files=files_meta,
+            sections=sections,
+            origin=origin,
+            source_revision=f"sha256:{pkg_sha}",
+            license_name=license_name or "UNKNOWN",
+        )
+        # Handle version bump if an earlier revision already occupied (skill, version) with different pkg_sha
+        eff_ver = max(1, int(version))
+        existing_rev = store.get_revision(skill, eff_ver)
+        while existing_rev is not None and str(existing_rev["package_sha"]).lower() != pkg_sha.lower():
+            eff_ver += 1
+            manifest["version"] = eff_ver
+            existing_rev = store.get_revision(skill, eff_ver)
+
+        store.upsert_revision_and_head(
+            skill=skill,
+            version=eff_ver,
+            package_sha=pkg_sha,
+            entry_sha=entry_sha,
+            manifest=manifest,
+            state=state,
+            git_oid=oid or "local",
+            object_ref=str(skill_md if skill_md.is_file() else pkg_dir),
+            source_revision=f"sha256:{pkg_sha}",
+        )
+        return mgr.complete_with_receipt(
+            op_id=op_id,
+            skill=skill,
+            version=eff_ver,
+            package_sha=pkg_sha,
+            oid=oid or "local",
+        )
+    except Exception:
+        try:
+            mgr.advance(op_id, "needs_review", failure_code="V3_RECEIPT_SYNC_ERROR")
+        except Exception:
+            pass
+        return None
+
+
 def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[str, Any]]:
-    """Recover any unfinished write-ahead operation journals left by an interrupted process."""
+    """Recover any unfinished write-ahead operation journals (file + sf3_operations SQLite)."""
+    recovered: List[Dict[str, Any]] = []
+    try:
+        v3_store = V3Store(db.db_path)
+        for item in JournaledOperationManager(v3_store).recover_unfinished():
+            recovered.append(
+                {
+                    "op_id": item["operation"],
+                    "skill": item["skill"],
+                    "outcome": item["state"],
+                    "source": "sf3_operations",
+                }
+            )
+    except Exception:
+        pass
+
     op_dir = cfg.home_path / ".operations"
     if not op_dir.exists():
-        return []
-    recovered: List[Dict[str, Any]] = []
+        return recovered
     for jpath in sorted(op_dir.glob("*.json")):
         try:
             rec = json.loads(jpath.read_text(encoding="utf-8"))
@@ -352,7 +489,18 @@ def list_staged_runs(cfg: FoundryConfig) -> List[Dict[str, Any]]:
                 adopted_set = {r["skill_name"] for r in json.loads(adopted_path.read_text(encoding="utf-8"))}
             except Exception:
                 pass
-        pending = [r for r in (manifest.get("skills") or []) if r["skill_name"] not in adopted_set]
+        rejected_path = d / "rejected.json"
+        rejected_set = set()
+        if rejected_path.exists():
+            try:
+                rejected_set = {r["skill_name"] for r in json.loads(rejected_path.read_text(encoding="utf-8"))}
+            except Exception:
+                pass
+        pending = [
+            r
+            for r in (manifest.get("skills") or [])
+            if r["skill_name"] not in adopted_set and r["skill_name"] not in rejected_set
+        ]
         runs.append(
             {
                 "run_id": manifest.get("run_id", d.name),
@@ -360,6 +508,7 @@ def list_staged_runs(cfg: FoundryConfig) -> List[Dict[str, Any]]:
                 "staging_dir": str(d),
                 "pending_skills": pending,
                 "adopted_skills": sorted(adopted_set),
+                "rejected_skills": sorted(rejected_set),
             }
         )
     return runs
@@ -385,6 +534,10 @@ def render_review_markdown(cfg: FoundryConfig, *, run_id: Optional[str] = None) 
             live_p = Path(row["live_skill_path"])
             prop_p = Path(run["staging_dir"]) / row["proposed_file"]
             lines.append(f"### Skill: `{sname}` (`{row.get('change_type', run['kind'])}`)")
+            if row.get("semver_before") and row.get("semver_after"):
+                lines.append(
+                    f"- SemVer: `{row['semver_before']}` -> `{row['semver_after']}` ({row.get('bump_type', 'patch')})"
+                )
             if "margin_before" in row:
                 lines.append(f"- Contrastive margin: `{row['margin_before']}` -> `{row['margin_after']}`")
             if row.get("reason"):
@@ -497,14 +650,29 @@ def adopt_staged_skill(
             "updated_at": time.time(),
         }
         _write_journal(cfg, op_id, journal)
+        cur_ver = int((before_db_row or {}).get("version") or 1)
+        v3_ctx = _v3_begin_op(
+            db,
+            op_id=op_id,
+            skill=skill_name,
+            kind="adopt",
+            target_sha=prop_sha,
+            target_version=cur_ver + 1,
+            journal_ref=str(_operations_dir(cfg) / f"{op_id}.json"),
+            before_sha=live_sha,
+            checkpoint_oid=checkpoint_oid,
+        )
 
         tmp_path = live_path.parent / f".SKILL.md.tmp.{os.getpid()}"
+        receipt_sha: Optional[str] = None
         try:
             tmp_path.write_bytes(prop_bytes)
             os.replace(tmp_path, live_path)
             journal["state"] = "swapped"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "swapped")
 
             # Reindex BEFORE committing version bump or receipt so an interrupted reindex leaves zero partial state
             client = ollama_client or OllamaClient(cfg)
@@ -512,6 +680,8 @@ def adopt_staged_skill(
             journal["state"] = "indexed"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "indexed")
 
             change_type = str(target_row.get("change_type") or target_run["kind"])
             commit_sha = _git_commit_if_inside_vault(
@@ -531,6 +701,19 @@ def adopt_staged_skill(
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
 
+            prov_row = db.get_skill_provenance(skill_name) or {}
+            receipt_sha = _v3_complete_op_with_revision(
+                v3_ctx,
+                op_id=op_id,
+                skill=skill_name,
+                version=new_ver,
+                pkg_dir=live_path.parent,
+                state="active",
+                origin="revision",
+                license_name=str(prov_row.get("license") or "UNKNOWN"),
+                oid=commit_sha,
+            )
+
             adopted_path = stage_dir / "adopted.json"
             receipt = {
                 "skill_name": skill_name,
@@ -538,12 +721,14 @@ def adopt_staged_skill(
                 "baseline_sha256": live_sha,
                 "new_sha256": prop_sha,
                 "backup_path": str(backup_file),
+                "receipt_sha": receipt_sha,
             }
             _append_receipt_once(adopted_path, receipt, "new_sha256")
 
             journal["state"] = "complete"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            _invalidate_v3_catalog_cache(db.db_path)
         except BaseException:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -557,6 +742,11 @@ def adopt_staged_skill(
                     cwd=str(cfg.vault_path),
                     capture_output=True,
                 )
+            if v3_ctx is not None:
+                try:
+                    v3_ctx[1].advance(op_id, "compensated", failure_code="ADOPT_FAILED")
+                except Exception:
+                    pass
             journal["state"] = "compensated"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
@@ -569,6 +759,8 @@ def adopt_staged_skill(
         "new_version": new_ver,
         "backup_path": str(backup_file),
         "vault_commit": commit_sha,
+        "receipt_sha": receipt_sha,
+        "operation_id": op_id,
         "reindexed_changed": re_rep.embedded_new_or_changed,
     }
 
@@ -661,9 +853,21 @@ def promote_staged_package(
             "updated_at": time.time(),
         }
         _write_journal(cfg, op_id, journal)
+        v3_ctx = _v3_begin_op(
+            db,
+            op_id=op_id,
+            skill=safe_name,
+            kind="import",
+            target_sha=actual_pkg_sha,
+            target_version=int((before_db_row or {}).get("version") or 0) + 1 if before_db_row else 1,
+            journal_ref=str(_operations_dir(cfg) / f"{op_id}.json"),
+            before_sha="",
+            checkpoint_oid=checkpoint_oid,
+        )
 
         tmp_dest = ensure_contained_path(vault, vault / f".tmp-import-{safe_name}-{os.getpid()}")
         prev_backup_dir: Optional[Path] = None
+        receipt_sha: Optional[str] = None
         if tmp_dest.exists():
             shutil.rmtree(tmp_dest)
         try:
@@ -678,6 +882,8 @@ def promote_staged_package(
             journal["state"] = "swapped"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "swapped")
 
             if (dest_dir / "SKILL.md").is_file():
                 _save_blob(cfg, (dest_dir / "SKILL.md").read_bytes())
@@ -687,6 +893,8 @@ def promote_staged_package(
             journal["state"] = "indexed"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "indexed")
 
             commit_sha: Optional[str] = None
             if ensure_vault_git_repo(vault):
@@ -705,6 +913,8 @@ def promote_staged_package(
                     commit_sha = None
 
             prov = row.get("provenance") or {}
+            eff_license = str(prov.get("license") or "UNKNOWN")
+            eff_origin = "created" if "create" in str(prov.get("origin_type") or row.get("change_type") or "") else "import"
             db.upsert_skill_provenance(
                 skill_name=safe_name,
                 origin_type=str(prov.get("origin_type") or row.get("change_type") or "external_acquired"),
@@ -714,9 +924,22 @@ def promote_staged_package(
                 repo=str(prov.get("repo") or ""),
                 revision=str(prov.get("revision") or ""),
                 path=str(prov.get("path") or "SKILL.md"),
-                license_name=str(prov.get("license") or "UNKNOWN"),
+                license_name=eff_license,
                 candidate_id=str(prov.get("candidate_id") or ""),
                 metadata=prov,
+            )
+
+            live_row = db.get_skill(safe_name) or {}
+            receipt_sha = _v3_complete_op_with_revision(
+                v3_ctx,
+                op_id=op_id,
+                skill=safe_name,
+                version=int(live_row.get("version") or 1),
+                pkg_dir=dest_dir,
+                state="active",
+                origin=eff_origin,
+                license_name=eff_license,
+                oid=commit_sha,
             )
 
             adopted_path = Path(staging_dir) / "adopted.json"
@@ -728,12 +951,14 @@ def promote_staged_package(
                     "package_sha256": actual_pkg_sha,
                     "vault_path": str(dest_dir / "SKILL.md"),
                     "vault_commit": commit_sha,
+                    "receipt_sha": receipt_sha,
                 },
                 "package_sha256",
             )
             journal["state"] = "complete"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            _invalidate_v3_catalog_cache(db.db_path)
         except BaseException:
             if tmp_dest.exists():
                 shutil.rmtree(tmp_dest, ignore_errors=True)
@@ -744,6 +969,11 @@ def promote_staged_package(
             db.restore_skill_row_snapshot(safe_name, before_db_row)
             if checkpoint_oid and _git_head_oid(vault) not in (None, checkpoint_oid):
                 subprocess.run(["git", "reset", "--hard", checkpoint_oid], cwd=str(vault), capture_output=True)
+            if v3_ctx is not None:
+                try:
+                    v3_ctx[1].advance(op_id, "compensated", failure_code="IMPORT_FAILED")
+                except Exception:
+                    pass
             journal["state"] = "compensated"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
@@ -756,6 +986,8 @@ def promote_staged_package(
         "vault_path": str(dest_dir / "SKILL.md"),
         "vault_commit": commit_sha,
         "package_sha256": actual_pkg_sha,
+        "receipt_sha": receipt_sha,
+        "operation_id": op_id,
         "reindexed_total": re_rep.indexed_total,
         "reindexed_changed": re_rep.embedded_new_or_changed,
     }
@@ -784,7 +1016,30 @@ def archive_skill(
     shutil.move(str(live_dir), str(dest_dir))
     client = ollama_client or OllamaClient(cfg)
     reindex_all(db, client, cfg, force=False)
-    return {"archived": True, "skill": skill_name, "pre_archive_path": str(dest_dir)}
+    op_id = f"archive-{skill_name}-{time.time_ns()}"
+    pkg_sha, _, _ = compute_dir_digests(dest_dir)
+    v3_ctx = _v3_begin_op(
+        db,
+        op_id=op_id,
+        skill=skill_name,
+        kind="archive",
+        target_sha=pkg_sha,
+        target_version=int(row.get("version") or 1),
+        journal_ref=f"archive:{dest_dir}",
+        before_sha=str(row.get("content_hash") or ""),
+    )
+    receipt_sha = _v3_complete_op_with_revision(
+        v3_ctx,
+        op_id=op_id,
+        skill=skill_name,
+        version=int(row.get("version") or 1),
+        pkg_dir=dest_dir,
+        state="archived",
+        origin="legacy",
+        oid="pre-archive",
+    )
+    _invalidate_v3_catalog_cache(db.db_path)
+    return {"archived": True, "skill": skill_name, "pre_archive_path": str(dest_dir), "receipt_sha": receipt_sha}
 
 
 def restore_skill(
@@ -809,7 +1064,30 @@ def restore_skill(
     shutil.move(str(src_dir), str(dest_dir))
     client = ollama_client or OllamaClient(cfg)
     reindex_all(db, client, cfg, force=False)
-    return {"restored": True, "skill": skill_name, "restored_path": str(dest_dir)}
+    restored_row = db.get_skill(skill_name) or {}
+    op_id = f"restore-{skill_name}-{time.time_ns()}"
+    pkg_sha, _, _ = compute_dir_digests(dest_dir)
+    v3_ctx = _v3_begin_op(
+        db,
+        op_id=op_id,
+        skill=skill_name,
+        kind="restore",
+        target_sha=pkg_sha,
+        target_version=int(restored_row.get("version") or 1),
+        journal_ref=f"restore:{dest_dir}",
+    )
+    receipt_sha = _v3_complete_op_with_revision(
+        v3_ctx,
+        op_id=op_id,
+        skill=skill_name,
+        version=int(restored_row.get("version") or 1),
+        pkg_dir=dest_dir,
+        state="active",
+        origin="legacy",
+        oid="restored",
+    )
+    _invalidate_v3_catalog_cache(db.db_path)
+    return {"restored": True, "skill": skill_name, "restored_path": str(dest_dir), "receipt_sha": receipt_sha}
 
 
 def purge_garbage_skills(
@@ -955,6 +1233,7 @@ def purge_garbage_skills(
     # 3. Immediately prune deleted skills from SQLite + FTS5
     client = ollama_client or OllamaClient(cfg)
     re_rep, _ = reindex_all(db, client, cfg, force=False)
+    _invalidate_v3_catalog_cache(db.db_path)
 
     return {
         "dry_run": False,
@@ -1110,20 +1389,37 @@ def rollback_skill(
             "updated_at": time.time(),
         }
         _write_journal(cfg, op_id, journal)
+        cur_ver = int((before_db_row or {}).get("version") or 1)
+        v3_ctx = _v3_begin_op(
+            db,
+            op_id=op_id,
+            skill=safe_name,
+            kind="rollback",
+            target_sha=restored_sha,
+            target_version=cur_ver + 1,
+            journal_ref=str(_operations_dir(cfg) / f"{op_id}.json"),
+            before_sha=current_sha,
+            checkpoint_oid=checkpoint_oid,
+        )
 
         tmp_path = live_path.parent / f".SKILL.md.rollback.{os.getpid()}"
+        receipt_sha: Optional[str] = None
         try:
             tmp_path.write_bytes(backup_bytes)
             os.replace(tmp_path, live_path)
             journal["state"] = "swapped"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "swapped")
 
             client = ollama_client or OllamaClient(cfg)
             re_rep, _ = reindex_all(db, client, cfg, force=False)
             journal["state"] = "indexed"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            if v3_ctx is not None:
+                v3_ctx[1].advance(op_id, "indexed")
 
             commit_sha = _git_commit_if_inside_vault(
                 live_path,
@@ -1137,9 +1433,22 @@ def rollback_skill(
                 new_sha256=restored_sha,
                 summary=f"Rolled back to baseline sha={restored_sha[:12]}",
             )
+            prov_row = db.get_skill_provenance(safe_name) or {}
+            receipt_sha = _v3_complete_op_with_revision(
+                v3_ctx,
+                op_id=op_id,
+                skill=safe_name,
+                version=new_ver,
+                pkg_dir=live_path.parent,
+                state="active",
+                origin="revision",
+                license_name=str(prov_row.get("license") or "UNKNOWN"),
+                oid=commit_sha,
+            )
             journal["state"] = "complete"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
+            _invalidate_v3_catalog_cache(db.db_path)
         except BaseException:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -1149,6 +1458,11 @@ def rollback_skill(
             db.restore_skill_row_snapshot(safe_name, before_db_row)
             if checkpoint_oid and _git_head_oid(cfg.vault_path) not in (None, checkpoint_oid):
                 subprocess.run(["git", "reset", "--hard", checkpoint_oid], cwd=str(cfg.vault_path), capture_output=True)
+            if v3_ctx is not None:
+                try:
+                    v3_ctx[1].advance(op_id, "compensated", failure_code="ROLLBACK_FAILED")
+                except Exception:
+                    pass
             journal["state"] = "compensated"
             journal["updated_at"] = time.time()
             _write_journal(cfg, op_id, journal)
@@ -1160,6 +1474,8 @@ def rollback_skill(
         "new_version": new_ver,
         "restored_sha256": restored_sha,
         "vault_commit": commit_sha,
+        "receipt_sha": receipt_sha,
+        "operation_id": op_id,
         "reindexed_total": re_rep.indexed_total,
     }
 
@@ -1194,3 +1510,41 @@ def auto_promote_staged_run(
         promoted.append(res)
 
     return {"auto_promoted": promoted, "skipped": skipped, "run_id": run_id}
+
+
+def reject_staged_skill(
+    cfg: FoundryConfig,
+    *,
+    skill_name: str,
+    run_id: str,
+    reason: str = "rejected_by_reviewer",
+    reviewer: str = "human",
+) -> Dict[str, Any]:
+    """Record an explicit rejection receipt for a pending staged proposal (non-destructive audit trail)."""
+    runs = [r for r in list_staged_runs(cfg) if r["run_id"] == run_id]
+    if not runs:
+        raise ValueError(f"Staging run '{run_id}' not found.")
+    row = next((x for x in runs[0]["pending_skills"] if x["skill_name"] == skill_name), None)
+    if row is None:
+        raise ValueError(f"No pending staged proposal for skill '{skill_name}' in run '{run_id}'.")
+    stage_dir = Path(runs[0]["staging_dir"])
+    rejected_path = stage_dir / "rejected.json"
+    sha_val = str(row.get("package_sha256") or row.get("sha256") or "")
+    _append_receipt_once(
+        rejected_path,
+        {
+            "skill_name": skill_name,
+            "rejected_at": time.time(),
+            "reviewer": reviewer,
+            "reason": reason[:500],
+            "sha256": sha_val,
+        },
+        "sha256",
+    )
+    return {
+        "rejected": True,
+        "skill": skill_name,
+        "run_id": run_id,
+        "sha256": sha_val,
+        "reason": reason[:500],
+    }

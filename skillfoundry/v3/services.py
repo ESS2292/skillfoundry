@@ -9,8 +9,11 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from skillfoundry.config import FoundryConfig
 from skillfoundry.db import FoundryDB
+from skillfoundry.trigger_tuner import queue_surgical_trigger_patch
 from skillfoundry.v3.flags import compute_policy_sha, get_v3_flags
+from skillfoundry.v3.governance import build_evidence_dashboard_v3, propose_self_improvement_v3
 from skillfoundry.v3.identity import canonical_sha256, load_tool_schemas
+from skillfoundry.v3.learning import diagnose_failure_v3, extract_verified_lessons_v3
 from skillfoundry.v3.planner import execute_plan_v3
 from skillfoundry.v3.reader import execute_read_v3
 from skillfoundry.v3.store import V3Error, V3Store
@@ -95,6 +98,7 @@ def service_report_v3(
     params: Dict[str, Any],
     *,
     force_enable: bool = False,
+    tuner_client: Any = None,
 ) -> Dict[str, Any]:
     def _run() -> Dict[str, Any]:
         if not force_enable:
@@ -118,15 +122,28 @@ def service_report_v3(
         ev_sha = hashlib.sha256(f"{workspace}|{decision_id}|{evidence_ref}".encode("utf-8")).hexdigest() if evidence_ref else None
         is_verified = bool(evidence_ref)
 
-        # Also mirror to v2 outcome_log with pinned decision intent when verified
+        # Run 7-cause failure diagnosis on wrong_match / used_and_failed before recording
+        diag: Optional[Dict[str, str]] = None
+        if outcome in ("wrong_match", "used_and_failed"):
+            diag = diagnose_failure_v3(
+                skill=skill,
+                fit=outcome,
+                failure=str(cause or outcome),
+                evidence=note,
+            )
+            if not cause:
+                cause = diag["cause"]
+
+        # Also mirror to v2 outcome_log with pinned decision intent when verified OR on wrong_match/used_and_failed
         drec = store.get_decision_with_items(decision_id)
         legacy_id = None
+        intent_text = str(drec["intent_clean"])[:500] if drec is not None else ""
         if drec is not None and str(drec["workspace"]) == workspace:
             legacy_id = db.log_outcome(
                 skill_name=skill,
                 outcome=outcome,
                 note=note[:500] if note else None,
-                intent=str(drec["intent_clean"])[:500] if is_verified else None,
+                intent=intent_text if (is_verified or outcome in ("wrong_match", "used_and_failed")) else None,
                 harness=harness,
                 max_anchors=cfg.golden_anchors_per_skill,
             )
@@ -150,6 +167,71 @@ def service_report_v3(
             tokens=skill_tokens,
             legacy_id=legacy_id,
         )
+
+        # Runtime self-healing pipeline on wrong_match / used_and_failed:
+        # 1. Persist diagnosis event, 2. Extract redacted failure lesson, 3. Queue surgical trigger boundary patch into staging
+        if diag is not None:
+            evt_id = f"evt-diag-{hashlib.sha256(f'{saved_id}|{skill}|{outcome}'.encode('utf-8')).hexdigest()[:16]}"
+            store.append_event(
+                event_id=evt_id,
+                scope=workspace,
+                subject=skill,
+                event_type="failure_diagnosed",
+                payload={
+                    "result_id": saved_id,
+                    "decision_id": decision_id,
+                    "outcome": outcome,
+                    "cause": diag["cause"],
+                    "next": diag["next"],
+                    "verified": verified_flag,
+                },
+            )
+            lesson_note = f"[{outcome}/{diag['cause']}] intent='{intent_text[:200]}' note='{note[:240]}'"
+            extract_verified_lessons_v3(
+                db,
+                store,
+                cfg,
+                workspace=workspace,
+                authorized=True,
+                notes=[lesson_note],
+                source_verified=False,  # Failures never add 'worked' Golden Anchors
+                matched_skill=None,
+                source_result_id=saved_id,
+            )
+            if outcome == "wrong_match" or diag["next"] == "tune_trigger":
+                patch_res = queue_surgical_trigger_patch(
+                    db,
+                    cfg,
+                    skill_name=skill,
+                    wrong_intent=intent_text or note,
+                    note=note,
+                    client=tuner_client,
+                )
+                patch_evt_id = f"evt-tpatch-{hashlib.sha256(f'{saved_id}|{skill}'.encode('utf-8')).hexdigest()[:16]}"
+                store.append_event(
+                    event_id=patch_evt_id,
+                    scope=workspace,
+                    subject=skill,
+                    event_type="trigger_patch_staged" if patch_res.get("staged") else "trigger_patch_skipped",
+                    payload={
+                        "result_id": saved_id,
+                        "staged": bool(patch_res.get("staged")),
+                        "run_id": patch_res.get("run_id"),
+                        "reason": str(patch_res.get("reason") or "")[:300],
+                    },
+                )
+                if patch_res.get("staged"):
+                    propose_self_improvement_v3(
+                        store,
+                        actor=harness,
+                        target="trigger_description",
+                        change=f"Staged contrastive boundary patch {patch_res.get('run_id')} for {skill}",
+                        mode="shadow",
+                        allowlist=["trigger_description"],
+                        external_review_required=True,
+                        workspace=workspace,
+                    )
+
         return {
             "ok": True,
             "request_id": req_id,
@@ -271,3 +353,37 @@ def service_status_v3(
         }
 
     return _validate_in_out("foundry_status_v3", params, _run)
+
+
+def service_dashboard_evidence_v3(
+    db: FoundryDB,
+    cfg: FoundryConfig,
+    *,
+    workspace: str = "default",
+) -> Dict[str, Any]:
+    """Assemble live workspace-scoped operating evidence using v3.governance.build_evidence_dashboard_v3."""
+    store = V3Store(cfg.db_file)
+    active_skills = [s["name"] for s in db.list_all_skills(include_embeddings=False)]
+    with db._connect() as conn:
+        suggested = [
+            str(r["skill_name"])
+            for r in conn.execute("SELECT DISTINCT skill_name FROM suggest_log").fetchall()
+        ]
+    results = store.list_results_for_workspace(workspace, limit=500)
+    events = [
+        {
+            "id": str(r["id"]),
+            "workspace": str(r["workspace"]),
+            "provenance": "observed",
+            "disposition": str(r["disposition"]),
+            "verified": bool(r["verified"]),
+            "tokens": int(r["tokens"] or 0),
+        }
+        for r in results
+    ]
+    return build_evidence_dashboard_v3(
+        workspace=workspace,
+        catalog=active_skills,
+        suggestions=suggested,
+        events=events,
+    )

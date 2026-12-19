@@ -22,7 +22,13 @@ from skillfoundry.config import FoundryConfig
 from skillfoundry.db import FoundryDB
 from skillfoundry.judge import _extract_json_object
 from skillfoundry.ollama_client import OllamaClient
+from skillfoundry.sandbox import pack_skill_for_context
 from skillfoundry.scorer import score_all_skills
+from skillfoundry.semver_docs import (
+    compute_semver_transition,
+    generate_skill_card_md,
+    render_changelog_entry,
+)
 
 _TASK_RECORD_FIELDS = set(getattr(TaskRecord, "__dataclass_fields__", {}).keys())
 _EDIT_RECORD_FIELDS = set(getattr(EditRecord, "__dataclass_fields__", {}).keys())
@@ -84,9 +90,14 @@ class OllamaSleepBackend(SleepBackend):
         return out
 
     def attempt(self, task: TaskRecord, skill: str, memory: str, sample_id: int = 0) -> str:
+        packed_skill = pack_skill_for_context(
+            skill,
+            max_chars=8000,
+            query_text=f"{task.intent} {task.context_excerpt or ''}",
+        )
         system = (
             "You are an AI coding agent executing a user task strictly according to the provided SKILL instructions.\n\n"
-            f"=== SKILL ===\n{skill[:8000]}\n"
+            f"=== SKILL ===\n{packed_skill}\n"
         )
         if memory:
             system += f"\n=== MEMORY ===\n{memory[:2000]}\n"
@@ -158,8 +169,10 @@ class OllamaSleepBackend(SleepBackend):
             'Return ONLY JSON: {"edits": [{"op": "add"|"replace"|"delete", "content": "<text>", '
             '"anchor": "<exact existing snippet if replace/delete else empty>", "rationale": "<why>"}]}'
         )
+        reflect_query = " ".join(t.intent for t, _ in (failures[:6] + successes[:6]))
+        packed_skill = pack_skill_for_context(skill, max_chars=8000, query_text=reflect_query)
         user = (
-            f"=== CURRENT SKILL ===\n{skill[:8000]}\n\n"
+            f"=== CURRENT SKILL ===\n{packed_skill}\n\n"
             f"=== FAILURES ===\n" + ("\n".join(fail_lines) or "(none — proactive refinement mode)") + "\n\n"
             f"=== PASSING TRAJECTORIES (PRESERVE & DISTILL) ===\n" + ("\n".join(succ_lines) or "(none)")
         )
@@ -228,7 +241,8 @@ def _generate_synthetic_stress_tasks(
     skill_path = Path(skill_row["canonical_path"])
     excerpt = ""
     if skill_path.exists():
-        excerpt = skill_path.read_text(encoding="utf-8", errors="replace")[:3500]
+        raw_skill_text = skill_path.read_text(encoding="utf-8", errors="replace")
+        excerpt = pack_skill_for_context(raw_skill_text, max_chars=3500, query_text=f"{sname} {desc}")
 
     generated: List[Dict[str, str]] = []
     if backend_name != "mock":
@@ -238,7 +252,7 @@ def _generate_synthetic_stress_tasks(
             "(include tricky edge cases, common pitfalls, and verification checks).\n"
             'Return ONLY JSON: {"tasks": [{"intent": "<realistic prompt>", "rubric": "<exact checkable criteria>"}]}\n\n'
             f"Skill description: {desc}\n"
-            f"Skill excerpt:\n{excerpt[:2500]}"
+            f"Skill excerpt:\n{pack_skill_for_context(excerpt, max_chars=2500, query_text=desc)}"
         )
         try:
             raw = client.chat(
@@ -517,14 +531,39 @@ def _run_compat_fanout_cycle(
             prop_name = f"proposed_SKILL.{sname}.md"
             prop_bytes = res.new_skill.encode("utf-8")
             (sf_stage / prop_name).write_bytes(prop_bytes)
+            prop_sha = hashlib.sha256(prop_bytes).hexdigest()
+            sv = compute_semver_transition(
+                raw_skill,
+                res.new_skill,
+                current_int_version=int(row.get("version") or 1),
+                change_type="adopt_sleep",
+            )
+            card_name = f"SKILL_CARD.{sname}.md"
+            (sf_stage / card_name).write_text(
+                generate_skill_card_md(res.new_skill, skill_name=sname, semver=sv["semver_after"]),
+                encoding="utf-8",
+            )
+            cl_entry = render_changelog_entry(
+                semver_after=sv["semver_after"],
+                semver_before=sv["semver_before"],
+                bump_type=sv["bump_type"],
+                change_type="adopt_sleep",
+                summary=f"Sleep evolution (baseline={res.baseline_score:.3f} -> candidate={res.candidate_score:.3f})",
+                sha256=prop_sha,
+            )
             staged_rows.append(
                 {
                     "skill_name": sname,
                     "change_type": "adopt_sleep",
                     "proposed_file": prop_name,
+                    "skill_card_file": card_name,
                     "live_skill_path": str(live_path),
-                    "sha256": hashlib.sha256(prop_bytes).hexdigest(),
+                    "sha256": prop_sha,
                     "live_sha256": live_sha,
+                    "semver_before": sv["semver_before"],
+                    "semver_after": sv["semver_after"],
+                    "bump_type": sv["bump_type"],
+                    "changelog_entry": cl_entry,
                     "skillopt_staging_dir": str(sf_stage),
                 }
             )
@@ -665,14 +704,42 @@ def run_foundry_sleep(
                     continue
                 prop_bytes = prop_src.read_bytes()
                 (sf_stage / row["proposed_file"]).write_bytes(prop_bytes)
+                prop_sha = hashlib.sha256(prop_bytes).hexdigest()
+                live_p = Path(row["live_skill_path"])
+                old_txt = live_p.read_text(encoding="utf-8", errors="replace") if live_p.is_file() else ""
+                new_txt = prop_bytes.decode("utf-8", errors="replace")
+                db_row = db.get_skill(row["skill_name"]) or {}
+                sv = compute_semver_transition(
+                    old_txt,
+                    new_txt,
+                    current_int_version=int(db_row.get("version") or 1),
+                    change_type="adopt_sleep",
+                )
+                card_name = f"SKILL_CARD.{row['skill_name']}.md"
+                (sf_stage / card_name).write_text(
+                    generate_skill_card_md(new_txt, skill_name=row["skill_name"], semver=sv["semver_after"]),
+                    encoding="utf-8",
+                )
                 staged_rows.append(
                     {
                         "skill_name": row["skill_name"],
                         "change_type": "adopt_sleep",
                         "proposed_file": row["proposed_file"],
+                        "skill_card_file": card_name,
                         "live_skill_path": row["live_skill_path"],
-                        "sha256": hashlib.sha256(prop_bytes).hexdigest(),
+                        "sha256": prop_sha,
                         "live_sha256": row.get("live_sha256", ""),
+                        "semver_before": sv["semver_before"],
+                        "semver_after": sv["semver_after"],
+                        "bump_type": sv["bump_type"],
+                        "changelog_entry": render_changelog_entry(
+                            semver_after=sv["semver_after"],
+                            semver_before=sv["semver_before"],
+                            bump_type=sv["bump_type"],
+                            change_type="adopt_sleep",
+                            summary="SkillOpt-Sleep staged revision",
+                            sha256=prop_sha,
+                        ),
                         "skillopt_staging_dir": staged_dir,
                     }
                 )

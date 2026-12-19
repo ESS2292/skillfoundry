@@ -29,6 +29,7 @@ from skillfoundry.policy import (
     validate_safe_skill_name,
 )
 from skillfoundry.promoter import promote_staged_package
+from skillfoundry.v3.trust import is_immutable_revision, verify_package_trust
 
 
 @dataclass
@@ -485,6 +486,34 @@ def inspect_candidate(
         existing_prov = db.find_provenance_by_hash(pkg_sha)
         if existing_prov is not None:
             dup_reason = f"Identical package content (sha256={pkg_sha[:12]}) already imported as '{existing_prov['skill_name']}'"
+
+    # Strict v3 supply-chain trust verification in quarantine before staging
+    raw_rev = str(cand.get("revision") or "").strip()
+    trust_rev = raw_rev if is_immutable_revision(raw_rev) else f"sha256:{pkg_sha}"
+    trust_res = verify_package_trust(
+        skill=skill_name,
+        revision=trust_rev,
+        package_sha=pkg_sha,
+        observed_sha=pkg_sha,
+        package_dir=qdir if qdir.exists() else None,
+        license_name=license_detected,
+        allowed_licenses=cfg.acquisition_allowed_licenses,
+        blocked_licenses=cfg.acquisition_blocked_licenses,
+        quarantined=True,
+        provenance_verified=True,
+        dependencies_passed=True,
+        sandbox_passed=True,
+        cfg=cfg,
+    )
+    if not trust_res.eligible_for_review and trust_res.reason in ("security", "digest", "quarantine"):
+        for issue in trust_res.issues:
+            findings.append(
+                PolicyFinding(
+                    severity="high",
+                    code=f"trust_{trust_res.reason}",
+                    detail=issue,
+                )
+            )
 
     decision: PolicyDecision = evaluate_package_policy(
         cfg,

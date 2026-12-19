@@ -52,10 +52,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system diagrams, SQLit
 
 ### 1. Install SkillFoundry
 
-Install the [v0.3.1 release from PyPI](https://pypi.org/project/skillfoundry/0.3.1/) in a clean Python 3.11+ virtual environment:
+Install the [v0.4.0 release from PyPI](https://pypi.org/project/skillfoundry/0.4.0/) in a clean Python 3.11+ virtual environment:
 
 ```bash
-python -m pip install "skillfoundry==0.3.1"
+python -m pip install "skillfoundry==0.4.0"
 skillfoundry --help
 skillfoundry starter ./skillfoundry-starter
 ```
@@ -148,6 +148,7 @@ skillfoundry create | validate | extract | audit | quality | cull | archive | re
 skillfoundry tune-triggers | sleep | review | adopt | rollback
 skillfoundry install-schedule | unschedule
 skillfoundry migrate | migrate-v3 | metrics-v3 | status-v3
+skillfoundry eval-run | enrich-graph | cluster-consolidate | sync-harnesses | dashboard
 ```
 
 ---

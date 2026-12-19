@@ -156,7 +156,7 @@ def backfill_v2_registry(
                     sections[0]["token_est"] = max(1, int(token_est))
 
                 prov = prov_map.get(name, {})
-                lic = str(prov.get("license") or "MIT")
+                lic = str(prov.get("license") or "").strip() or "UNKNOWN"
                 src_rev = str(prov.get("revision") or "v2-backfill")
                 origin_raw = str(prov.get("origin_type") or "")
                 if "create" in origin_raw:
