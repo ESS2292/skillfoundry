@@ -187,3 +187,10 @@ benchmark does not reproduce them. On that 500-task evaluation (`300 dev + 200 f
 - **Contributing Guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **Changelog & Roadmap:** [CHANGELOG.md](CHANGELOG.md) | [ROADMAP.md](ROADMAP.md)
+
+---
+
+## Works well with
+- [SkillFoundry](https://github.com/ESS2292/skillfoundry) — Python MCP server for progressive `SKILL.md` discovery, validation, evolution, and outcome tracking.
+- [Kerr-OSS](https://github.com/ESS2292/Kerr-OSS) — Local-first multi-model AI agent workspace (Apache-2.0).
+- [skyfall](https://github.com/ESS2292/skyfall) — Zero-token Windows desktop & browser automation for Google Antigravity.
