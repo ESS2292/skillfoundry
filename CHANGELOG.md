@@ -4,6 +4,15 @@ All notable changes to SkillFoundry are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-19
+
+### Changed (Breaking MCP Tool Surface Consolidation)
+- **17-Tool Verb-First MCP Refactor (`skillfoundry/mcp_server.py`, `consolidation.py`, `v3/services.py`):** Consolidated the 24-tool MCP surface down to 17 distinct verb-first tools, removing all 6 `_v3` tool suffixes and merging overlapping v1/v2/v3 pairs into unified `foundry_find`, `foundry_plan`, `foundry_get`, `foundry_report`, `foundry_inspect`, `foundry_audit`, and `foundry_stats` tools while adding dedicated `foundry_promote` and `foundry_purge` lifecycle tools.
+- **100% Nested Schema Documentation & MCP `ToolAnnotations`:** Documented every nested Pydantic parameter field (`129/129`), aligned 8-cause failure attribution descriptions with enum values, and attached explicit `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 17 tools.
+
+### Added
+- **Repository Hero Banner (`docs/assets/skillfoundry-banner.jpg`, `README.md`):** Added official SkillFoundry visual banner and `uvx` / `pipx` quickstart commands.
+
 ## [0.4.1] - 2026-12-19
 
 ### Added

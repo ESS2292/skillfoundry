@@ -1,5 +1,9 @@
 # SkillFoundry
 
+<p align="center">
+  <img src="docs/assets/skillfoundry-banner.jpg" alt="SkillFoundry — Keep agent skills out of context. Route, inspect, and evolve over MCP." width="100%">
+</p>
+
 **Local-first skill intelligence, multi-skill composition, supply-chain trust, and validation-gated self-improvement for AI coding agents.**
 
 [![CI](https://github.com/ESS2292/skillfoundry/actions/workflows/ci.yml/badge.svg)](https://github.com/ESS2292/skillfoundry/actions/workflows/ci.yml)
@@ -55,12 +59,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system diagrams, SQLit
 
 ### 1. Install SkillFoundry
 
-Install the [v0.4.1 release from PyPI](https://pypi.org/project/skillfoundry/0.4.1/) in a clean Python 3.11+ virtual environment:
+Install the [v0.5.0 release from PyPI](https://pypi.org/project/skillfoundry/0.5.0/) in a clean Python 3.11+ virtual environment (or run directly via `uvx` / `pipx`):
 
 ```bash
-python -m pip install "skillfoundry==0.4.1"
+python -m pip install "skillfoundry==0.5.0"
 skillfoundry --help
 skillfoundry starter ./skillfoundry-starter
+
+# Or run / install in an isolated tool environment:
+uvx skillfoundry --help
+pipx install skillfoundry
 ```
 
 The starter command exports version-matched client templates, the entry
@@ -139,10 +147,13 @@ Install the front-door agent skill from [`plugin/skills/skillfoundry/SKILL.md`](
 
 ## MCP Tools & CLI Reference
 
-### 24 MCP Tools
-- **Core Recall & Telemetry (v1):** `foundry_find`, `foundry_get`, `foundry_brainstorm`, `foundry_report`, `foundry_audit`, `foundry_quality`, `foundry_stats`, `foundry_reindex`
-- **Lifecycle, Quarantine & Evolution (v2):** `foundry_resolve`, `foundry_compose`, `foundry_discover`, `foundry_inspect`, `foundry_acquire`, `foundry_validate`, `foundry_create`, `foundry_extract`, `foundry_evolve`, `foundry_rollback`
-- **Opt-In Schema-Validated Registry & Progressive Planner (v3):** `foundry_plan_v3`, `foundry_read_v3`, `foundry_report_v3`, `foundry_evaluate_v3`, `foundry_metrics_v3`, `foundry_status_v3` *(enable via `"v3": {"enabled": true, "mode": "active"}` in `~/.skillfoundry/config.json` after running `skillfoundry migrate-v3`)*
+### 17 Consolidated Verb-First MCP Tools
+All 17 tools carry full MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and 100% documented parameter schemas:
+- **Routing, Composition & Progressive Reading:** `foundry_find`, `foundry_plan`, `foundry_get`
+- **Telemetry & Lesson Extraction:** `foundry_report`, `foundry_extract`
+- **Discovery, Quarantine Inspection & Authoring:** `foundry_discover`, `foundry_inspect`, `foundry_acquire`, `foundry_create`
+- **Evolution, Benchmarking & Gated Lifecycle:** `foundry_evolve`, `foundry_evaluate`, `foundry_promote`, `foundry_rollback`, `foundry_purge`
+- **Auditing, Metrics & Indexing:** `foundry_audit`, `foundry_stats`, `foundry_reindex`
 
 ### CLI Commands
 ```text

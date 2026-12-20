@@ -145,7 +145,7 @@ def propose_cluster_consolidation(
             f"2. Match against the specialist spokes below:\n"
             + "\n".join(f"   {ln}" for ln in spoke_lines)
             + "\n"
-            f"3. Load the winning specialist spoke via `foundry_read_v3` or `foundry_get` rather than duplicating its instructions.\n\n"
+            f"3. Load the winning specialist spoke via `foundry_get` (with `decision_id` for pinned reads) rather than duplicating its instructions.\n\n"
             f"## Guardrails & Verification\n"
             f"- Verify the chosen specialist covers every mandatory requirement without conflating neighboring domains.\n"
             f"- Never delete or archive specialist spokes without explicit human review and regression evidence.\n"

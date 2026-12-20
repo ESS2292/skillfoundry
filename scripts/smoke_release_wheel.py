@@ -21,7 +21,7 @@ async def exercise_protocol(env: dict[str, str], cwd: Path) -> None:
     async with Client(transport, timeout=20) as client:
         names = {tool.name for tool in await client.list_tools()}
         assert {"foundry_stats", "foundry_find", "foundry_get"} <= names
-        result = await client.call_tool("foundry_stats", {})
+        result = await client.call_tool("foundry_stats", {"params": {}})
         assert json.loads(result.content[0].text)["skills_indexed"] >= 1
         found = await client.call_tool("foundry_find", {"params": {
             "intent": "Normalize inconsistent CSV headers and validate column counts",

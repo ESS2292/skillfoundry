@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skillfoundry"
-version = "0.4.1"
+version = "0.5.0"
 description = "Local-first skill intelligence, multi-skill composition, supply-chain trust, and validation-gated SkillOpt evolution engine for AI coding agents."
 readme = "README.md"
 license = "MIT"

@@ -44,16 +44,31 @@ def test_page15_step1_discover_tools_entry_skill_and_client_templates() -> None:
 
     tools = asyncio.run(mcp.list_tools())
     tool_names = {t.name for t in tools}
-    assert len(tool_names) == 24
-    for v3_tool in (
-        "foundry_plan_v3",
-        "foundry_read_v3",
-        "foundry_report_v3",
-        "foundry_evaluate_v3",
-        "foundry_metrics_v3",
-        "foundry_status_v3",
-    ):
-        assert v3_tool in tool_names
+    assert len(tool_names) == 17
+    assert not any(name.endswith("_v3") for name in tool_names)
+    expected_tools = {
+        "foundry_find",
+        "foundry_plan",
+        "foundry_get",
+        "foundry_report",
+        "foundry_extract",
+        "foundry_discover",
+        "foundry_inspect",
+        "foundry_acquire",
+        "foundry_create",
+        "foundry_evolve",
+        "foundry_evaluate",
+        "foundry_promote",
+        "foundry_rollback",
+        "foundry_purge",
+        "foundry_audit",
+        "foundry_stats",
+        "foundry_reindex",
+    }
+    assert tool_names == expected_tools
+    for tool in tools:
+        assert tool.annotations is not None, f"Missing ToolAnnotations on {tool.name}"
+        assert tool.description, f"Missing description on {tool.name}"
 
     for _, _, rel_cfg in NINE_CLIENTS:
         cfg_path = repo_root / rel_cfg

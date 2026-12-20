@@ -122,7 +122,7 @@ def service_report_v3(
         ev_sha = hashlib.sha256(f"{workspace}|{decision_id}|{evidence_ref}".encode("utf-8")).hexdigest() if evidence_ref else None
         is_verified = bool(evidence_ref)
 
-        # Run 7-cause failure diagnosis on wrong_match / used_and_failed before recording
+        # Run 8-cause failure diagnosis on wrong_match / used_and_failed before recording
         diag: Optional[Dict[str, str]] = None
         if outcome in ("wrong_match", "used_and_failed"):
             diag = diagnose_failure_v3(

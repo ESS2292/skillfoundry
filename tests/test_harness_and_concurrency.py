@@ -19,30 +19,26 @@ def test_mcp_server_registers_all_v1_and_v2_tools_with_valid_schemas() -> None:
         return {t.name for t in tools}
 
     names = asyncio.run(_list())
-    expected_v1 = {
+    expected_consolidated = {
         "foundry_find",
+        "foundry_plan",
         "foundry_get",
-        "foundry_brainstorm",
         "foundry_report",
-        "foundry_audit",
-        "foundry_quality",
-        "foundry_stats",
-        "foundry_reindex",
-    }
-    expected_v2 = {
+        "foundry_extract",
         "foundry_discover",
         "foundry_inspect",
         "foundry_acquire",
-        "foundry_validate",
         "foundry_create",
-        "foundry_compose",
-        "foundry_resolve",
-        "foundry_extract",
         "foundry_evolve",
+        "foundry_evaluate",
+        "foundry_promote",
         "foundry_rollback",
+        "foundry_purge",
+        "foundry_audit",
+        "foundry_stats",
+        "foundry_reindex",
     }
-    assert expected_v1 <= names
-    assert expected_v2 <= names
+    assert names == expected_consolidated
 
 
 def test_concurrent_duplicate_acquisition_allows_only_one_promotion(
