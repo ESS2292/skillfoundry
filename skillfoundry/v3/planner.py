@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import time
 from pathlib import Path
@@ -41,6 +42,7 @@ _CATALOG_MEM_CACHE: Dict[
 
 def invalidate_catalog_cache(db_path: Optional[Path] = None) -> None:
     """Invalidate incremental in-memory catalog & catalog_sha cache on writes/reindexes."""
+    _SKILL_TOKEN_CACHE.clear()
     if db_path is None:
         _CATALOG_MEM_CACHE.clear()
     else:
@@ -116,6 +118,7 @@ _FORMAT_AND_TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "powerpoint": ("pptx", "slides", "presentation", "deck"),
     "pptx": ("powerpoint", "slides", "presentation", "deck"),
     "slide": ("pptx", "slides", "presentation", "deck"),
+    "slides": ("pptx", "powerpoint", "presentation", "deck"),
     "deck": ("pptx", "slides", "presentation"),
     "excel": ("xlsx", "spreadsheet", "workbook", "sheet"),
     "xlsx": ("excel", "spreadsheet", "workbook", "sheet"),
@@ -126,39 +129,206 @@ _FORMAT_AND_TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "pdf": ("pdf", "document", "extract"),
     "postgresql": ("postgres", "sql", "database", "query"),
     "postgres": ("postgresql", "sql", "database"),
-    "ga4": ("analytics", "tracking", "event", "attribution"),
-    "rtl": ("localization", "i18n", "locale", "internationalization"),
+    "sql": ("query", "database", "postgres"),
+    "matplotlib": ("visualization", "chart", "plot", "python"),
+    "seaborn": ("visualization", "chart", "plot", "python"),
+    "ga4": ("conversion", "tracking", "analytics", "event", "gtm"),
+    "rtl": ("i18n", "localization", "locale", "internationalization"),
     "localization": ("i18n", "locale", "rtl", "internationalization"),
-    "locale": ("i18n", "localization", "internationalization"),
+    "locale": ("i18n", "review", "localization", "internationalization"),
     "tla": ("tlaplus", "formal", "specification", "statechart"),
-    "rice": ("prioritization", "roadmap", "scoring"),
+    "rice": ("impact", "estimation", "prioritization", "scoring"),
     "sli": ("slo", "observability", "alert", "monitoring"),
-    "runbook": ("incident", "oncall", "alert", "recovery"),
+    "slo": ("sli", "observability", "alert", "monitoring"),
+    "runbook": ("operational", "procedure", "oncall", "alert", "recovery"),
+    "oncall": ("runbook", "operational", "procedure", "alert"),
+    "operator": ("runbook", "operational", "procedure", "oncall"),
     "sop": ("operations", "process", "raci", "workflow"),
-    "adr": ("architecture", "decision"),
+    "adr": ("architecture", "decision", "architectural", "template"),
+    "ingestion": ("pipeline", "etl", "batch", "data"),
+    "ingest": ("pipeline", "etl", "batch", "data"),
+    "etl": ("pipeline", "ingestion", "batch", "data"),
+    "grain": ("schema", "evaluation", "dimensional", "reporting"),
+    "backfill": ("migration", "safety", "rollback", "schema"),
+    "barcode": ("schema", "design", "entity", "table", "database"),
+    "destination": ("schema", "design", "entity", "table", "database"),
+    "outlier": ("explore", "dataset", "profile", "quality"),
+    "uncertainty": ("statistical", "statistics", "confidence", "distribution"),
+    "satisfaction": ("statistical", "survey", "research"),
+    "burst": ("load", "modeling", "capacity", "traffic"),
+    "canary": ("deployment", "rollout", "fallback", "release"),
+    "rollout": ("deployment", "plan", "staged", "release"),
+    "preflight": ("deploy", "checklist", "release"),
+    "flaky": ("systematic", "debugging", "debug", "reproducible"),
+    "microcopy": ("ux", "copy", "message", "inline"),
+    "readme": ("documentation", "onboarding", "technical"),
+    "handbook": ("documentation", "plan", "onboarding", "diataxis"),
+    "milestone": ("roadmap", "update", "reprioritize", "initiative"),
+    "monorepo": ("pattern", "analysis", "codebase", "module"),
+    "unfamiliar": ("codebase", "context", "module", "architecture"),
+    "codebase": ("repository", "workspace", "module", "context"),
+    "rag": ("retrieval", "augmented", "chunking", "embedding", "vector"),
+    "retrieval": ("rag", "chunking", "embedding", "vector", "architecture"),
+    "experiment": ("ab", "testing", "variant", "hypothesis"),
+    "transcript": ("synthesis", "themes", "insights", "interview"),
+    "abandon": ("cro", "conversion", "funnel", "form"),
+    "abandonment": ("cro", "conversion", "funnel", "form"),
+    "worksheet": ("lead", "magnet", "emails", "gating"),
+    "bundle": ("offer", "pricing", "value", "bonus"),
+    "press": ("public", "relations", "media", "reporter"),
+    "nonprofit": ("co", "marketing", "partner", "joint"),
+    "paint": ("performance", "audit", "vitals", "latency"),
+    "fold": ("performance", "optimization", "rendering", "latency"),
+    "spike": ("poc", "research", "prototype", "timeboxed"),
+    "classifier": ("prompt", "engineering", "llm", "evaluation"),
+    "seo": ("search", "audit", "visibility", "keyword"),
+    "prd": ("write", "spec", "requirements", "feature"),
+    "mvp": ("scoping", "scope", "viable", "minimum"),
 }
 
+_SYNTHETIC_STEP_OUT_RE = re.compile(r"(?i)^step[_-]?\d+(?:[_-]?output)?$")
 
-def _build_focused_fts_query(query_text: str, subtask: SubtaskSpec) -> str:
-    """Build a stopword-free, stem-and-alias-enriched FTS5 query string so all 16 BM25 slots carry high-IDF domain terms."""
-    base_tokens = extract_capability_tokens(f"{subtask.output} {query_text}")
-    enriched: List[str] = []
+_SKILL_TOKEN_CACHE: Dict[
+    Tuple[str, str],
+    Tuple[set[str], set[str], List[str], set[str], set[str]],
+] = {}
+
+_TRADING_SKILL_RE = re.compile(
+    r"(?i)(?:^(?:stockbee|staskh|ibd|trader|manifoldbt|parabolic-short|pair-trade|trade-hypothesis|"
+    r"pead-screener|chart-ema|news-reaction-failure|report-stock|"
+    r"futures-position|cot-contrarian|uptrend-analyzer|downtrend-duration|scanner-bullish|crypto-|ib-trades|ib-report|ib-create|ib-find)\b|"
+    r"\b(?:us\s+stocks?|us\s+equities|ohlcv|for\s+a\s+stock|stock\s+price|earnings\s+dates|eps\s+estimates|"
+    r"short\s+trade|backtest|momentum\s+burst|bullish|bearish|futures\s+contracts?|cryptocurrency|on-chain|detector\s+tickets)\b)"
+)
+_TRADING_QUERY_RE = re.compile(
+    r"(?i)\b(?:stocks?|equit(?:y|ies)|trading|trader|trades|ohlcv|tickers?|earnings|eps|portfolio|"
+    r"bullish|bearish|breakout|screener|backtest|futures|forex|options|crypto\w*|bitcoin|ethereum|defi|"
+    r"candlestick|sharpe|drawdown|hedge|quant|alpha|market\s+cap|short\s+squeeze)\b"
+)
+
+_ACCOUNTING_SKILL_NAMES = frozenset(
+    {
+        "payroll-prep",
+        "finance-close-checklist",
+        "close-month",
+        "month-end-prep",
+        "finance-variance-analysis",
+        "finance-reconciliation",
+    }
+)
+_ACCOUNTING_QUERY_RE = re.compile(
+    r"(?i)\b(?:payroll|wages?|salary|salaries|timesheets?|month-end|close\s+the\s+books|general\s+ledger|"
+    r"journal\s+entr(?:y|ies)|accounts?\s+(?:payable|receivable)|balance\s+sheet|income\s+statement|p&l|"
+    r"fp&a|budget\s+vs\.?\s+actuals?|financial\s+close|gaap|ifrs|bookkeeping|tax\s+filing)\b"
+)
+
+_VIDEO_SKILL_RE = re.compile(r"(?i)^(?:video-creation|video-making|video-interaction-mapper|ketchup-video)$")
+_VIDEO_QUERY_RE = re.compile(r"(?i)\b(?:videos?|footage|clips?|mp4|ffmpeg|voiceover|reels?|storyboard|film)\b")
+
+_AGENT_MEMORY_SKILL_NAMES = frozenset(
+    {
+        "correct",
+        "update",
+        "import-memory",
+        "diagnosing-superpowers",
+        "smart-explore",
+        "mem-search",
+        "knowledge-agent",
+        "poteto-help",
+        "built-in-browser",
+        "file-reading",
+    }
+)
+_AGENT_MEMORY_QUERY_RE = re.compile(
+    r"(?i)\b(?:ai-memory|agent\s+memory|persistent\s+memory|accumulated\s+project\s+memory|wiki\s+memory|"
+    r"superpowers?|poteto|pstack|built-in\s+browser|claude\s+desktop|refresh\s+memory|mistakes\s+agents)\b"
+)
+
+_AUTOPILOT_CONNECTOR_SKILLS = frozenset(
+    {
+        "report-pack",
+        "call-list",
+        "ticket-deflector",
+        "restock",
+    }
+)
+_AUTOPILOT_QUERY_RE = re.compile(
+    r"(?i)\b(?:report\s+pack|recurring\s+report|today['\u2019]s\s+call\s+list|shopify|stripe|paypal|square|forwarded\s+customer\s+email)\b"
+)
+
+_SKILL_AUTHOR_QUERY_RE = re.compile(r"(?i)\b(?:skills?|skillfoundry|plugin|cowork\s+plugin)\b")
+_REPLICA_QUERY_RE = re.compile(r"(?i)\b(?:replica\w*|clone|copycat|recreate\s+(?:an?\s+)?app)\b")
+_CAD_3D_QUERY_RE = re.compile(r"(?i)\b(?:3d|cad|mesh|point\s+clouds?|stl|solidworks|blender|freecad|geometry|gpu\s+shader)\b")
+_DELIVERABLE_VERB_RE = re.compile(
+    r"(?i)\b(?:plan|design|draft|write|build|create|review|verify|audit|model|estimate|profile|define|"
+    r"prepare|inspect|assess|resequence|map|identify|score|organize|compare|query|visualize|extract|document|choose|explore|set|specify|trace|check|isolate|tighten)\b"
+)
+
+_EXCEL_QUERY_RE = re.compile(r"(?i)\b(?:excel|xlsx|workbook|spreadsheet)\b")
+_EXCEL_SKILL_RE = re.compile(r"(?i)\b(?:xlsx|excel|spreadsheet|workbook)\b")
+_WORD_QUERY_RE = re.compile(r"(?i)(?:\bdocx\b|\bword\s+(?:report|document|template|handbook|file|memo|brief|summary)\b)")
+_WORD_SKILL_RE = re.compile(r"(?i)\b(?:docx|word\s+document|\.docx)\b")
+_PPTX_QUERY_RE = re.compile(r"(?i)\b(?:powerpoint|pptx|slide\s+deck|board\s+slides?|lecture\s+deck|presentation\s+deck)\b")
+_PPTX_SKILL_RE = re.compile(r"(?i)\b(?:pptx|potx|powerpoint|slide\s+decks?)\b")
+_SQL_QUERY_RE = re.compile(r"(?i)\b(?:sql|postgresql|postgres|sqlite|mysql|bigquery|snowflake)\b")
+_SQL_SKILL_RE = re.compile(r"(?i)\b(?:sql|postgresql|postgres|query|queries|database|schema)\b")
+
+
+def _morph_stems(clean: str) -> List[str]:
+    """Generate lightweight deterministic morphological stems so verb/gerund/noun forms align."""
+    if clean in ("shipping", "building", "marketing", "accounting", "engineering", "training", "onboarding"):
+        return []
+    stems: List[str] = []
+    if len(clean) >= 5 and clean.endswith("ies"):
+        stems.append(clean[:-3] + "y")
+    if len(clean) >= 6 and clean.endswith("ing"):
+        base = clean[:-3]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in "bdfglmnprstvz":
+            stems.append(base[:-1])
+        stems.append(base)
+        if not base.endswith(("e", "y", "i")):
+            stems.append(base + "e")
+    if len(clean) >= 7 and clean.endswith("tion"):
+        if clean.endswith("ization") and len(clean) >= 9:
+            stems.append(clean[:-7] + "ize")
+        elif clean.endswith("ation") and len(clean) >= 8:
+            stems.append(clean[:-5] + "e")
+            stems.append(clean[:-5])
+        elif clean.endswith("estion"):
+            stems.append(clean[:-3])
+    if len(clean) >= 6 and clean.endswith("er") and not clean.endswith(("eer", "ier", "ver", "ter", "der", "per")):
+        base = clean[:-2]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in "bdfglmnprst":
+            stems.append(base[:-1])
+        stems.append(base)
+    if clean in ("statistical", "statistics", "stats"):
+        stems.extend(("statistical", "statistics", "stats"))
+    elif clean in ("synthesis", "synthesize", "synthesizing"):
+        stems.extend(("synthesis", "synthesize"))
+    return [s for s in stems if len(s) >= 3 and s != clean]
+
+
+def _build_focused_fts_query(query_text: str, subtask: SubtaskSpec, has_explicit_req: bool = False) -> str:
+    """Build a stopword-free, stem-and-alias-enriched FTS5 query keeping all original query tokens first."""
+    out_prefix = subtask.output if (has_explicit_req and not _SYNTHETIC_STEP_OUT_RE.match(subtask.output or "")) else ""
+    base_tokens = extract_capability_tokens(f"{out_prefix} {query_text}".strip())
+    primaries: List[str] = []
+    expansions: List[str] = []
     for tok in base_tokens:
         clean = re.sub(r"[^a-z0-9_]", "", tok.lower())
-        if len(clean) >= 2 and clean not in enriched:
-            enriched.append(clean)
+        if len(clean) >= 2 and clean not in primaries:
+            primaries.append(clean)
+        for st in _morph_stems(clean):
+            if st not in primaries and st not in expansions:
+                expansions.append(st)
         for syn in _FORMAT_AND_TECH_SYNONYMS.get(clean, ()):
-            if syn not in enriched:
-                enriched.append(syn)
-        if clean.endswith("ies") and len(clean) >= 5:
-            stem = clean[:-3] + "y"
-            if stem not in enriched:
-                enriched.append(stem)
-        elif clean.endswith("ing") and len(clean) >= 6:
-            stem = clean[:-3]
-            if stem not in enriched:
-                enriched.append(stem)
-    return " ".join(enriched[:16])
+            if syn not in primaries and syn not in expansions:
+                expansions.append(syn)
+    combined: List[str] = list(primaries)
+    for ex in expansions:
+        if ex not in combined:
+            combined.append(ex)
+    return " ".join(combined[:24])
 
 
 def _expanded_token_set(text: str) -> set[str]:
@@ -168,36 +338,151 @@ def _expanded_token_set(text: str) -> set[str]:
         clean = re.sub(r"[^a-z0-9_]", "", t.lower())
         if clean:
             extra.add(clean)
+            extra.update(_morph_stems(clean))
             extra.update(_FORMAT_AND_TECH_SYNONYMS.get(clean, ()))
-            if clean.endswith("ies") and len(clean) >= 5:
-                extra.add(clean[:-3] + "y")
     return toks | extra
+
+
+def _domain_specificity_factors(skill_row: Dict[str, Any], query_context: str) -> Tuple[float, float]:
+    """Return (coverage_multiplier, profile_multiplier) enforcing vertical preconditions & deliverable alignment."""
+    sname = str(skill_row["name"]).lower()
+    desc = str(skill_row.get("description") or "")
+    skill_header = f"{sname} {desc}"
+    q_low = (query_context or "").lower()
+
+    cov_mult = 1.0
+    prof_mult = 1.0
+
+    # 1. Closed vertical preconditions: Equities/Trading/Crypto, Accounting/Payroll, and Video Production
+    if _TRADING_SKILL_RE.search(skill_header) and not _TRADING_QUERY_RE.search(q_low):
+        cov_mult *= 0.12
+        prof_mult *= 0.35
+    if sname in _ACCOUNTING_SKILL_NAMES and not _ACCOUNTING_QUERY_RE.search(q_low):
+        cov_mult *= 0.18
+        prof_mult *= 0.40
+    if _VIDEO_SKILL_RE.match(sname) and not _VIDEO_QUERY_RE.search(q_low):
+        cov_mult *= 0.12
+        prof_mult *= 0.35
+
+    # 2. Specific third-party app / vendor wrappers
+    if sname.startswith("cli-anything-"):
+        app_slug = sname[len("cli-anything-"):].replace("-", " ")
+        app_head = app_slug.split()[0] if app_slug else ""
+        if "cli-anything" not in q_low and (not app_head or app_head not in q_low):
+            cov_mult *= 0.12
+            prof_mult *= 0.35
+    elif sname.startswith("figma-") and "figma" not in q_low:
+        cov_mult *= 0.15
+        prof_mult *= 0.40
+    elif sname == "3d-cad" and not _CAD_3D_QUERY_RE.search(q_low):
+        cov_mult *= 0.15
+        prof_mult *= 0.40
+    elif sname == "migrate-to-shoehorn" and "shoehorn" not in q_low:
+        cov_mult *= 0.12
+        prof_mult *= 0.35
+
+    # 3. Meta skill-authoring, internal agent-memory utilities, connected inbox autopilots, app-cloning suite, & passive principles
+    if (sname.endswith("-skill") or sname.startswith("skill-")) and not _SKILL_AUTHOR_QUERY_RE.search(q_low):
+        cov_mult *= 0.15
+        prof_mult *= 0.40
+    elif (sname.startswith("ai-memory-") or sname in _AGENT_MEMORY_SKILL_NAMES) and not _AGENT_MEMORY_QUERY_RE.search(q_low):
+        cov_mult *= 0.15
+        prof_mult *= 0.38
+    elif sname in _AUTOPILOT_CONNECTOR_SKILLS and not _AUTOPILOT_QUERY_RE.search(q_low):
+        cov_mult *= 0.22
+        prof_mult *= 0.45
+    elif sname.startswith("replica-") and not _REPLICA_QUERY_RE.search(q_low):
+        cov_mult *= 0.22
+        prof_mult *= 0.50
+    elif sname.startswith("principle-") and _DELIVERABLE_VERB_RE.search(q_low):
+        cov_mult *= 0.42
+        prof_mult *= 0.65
+
+    # 4. Explicit output artifact format constraints checked against primary skill purpose (name + description)
+    if _EXCEL_QUERY_RE.search(q_low):
+        if _EXCEL_SKILL_RE.search(skill_header):
+            cov_mult *= 1.22
+        else:
+            cov_mult *= 0.42
+            prof_mult *= 0.45
+    if _WORD_QUERY_RE.search(q_low):
+        if _WORD_SKILL_RE.search(skill_header):
+            cov_mult *= 1.22
+        else:
+            cov_mult *= 0.42
+            prof_mult *= 0.45
+    if _PPTX_QUERY_RE.search(q_low) and "figma" not in q_low:
+        if _PPTX_SKILL_RE.search(skill_header):
+            cov_mult *= 1.22
+        else:
+            cov_mult *= 0.42
+            prof_mult *= 0.45
+    if _SQL_QUERY_RE.search(q_low):
+        if _SQL_SKILL_RE.search(skill_header):
+            cov_mult *= 1.15
+        else:
+            cov_mult *= 0.48
+            prof_mult *= 0.55
+
+    return cov_mult, prof_mult
+
+
+def _get_cached_skill_tokens(
+    skill_row: Dict[str, Any],
+    manifest: Dict[str, Any],
+) -> Tuple[set[str], set[str], List[str], set[str], set[str]]:
+    sname = str(skill_row["name"])
+    chash = str(skill_row.get("content_hash") or "")
+    caps_tuple = tuple(manifest.get("capabilities") or ())
+    outs_tuple = tuple(manifest.get("outputs") or ())
+    cache_key = (sname, f"{chash}:{len(caps_tuple)}:{len(outs_tuple)}")
+    cached = _SKILL_TOKEN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    caps = " ".join(caps_tuple)
+    outs = " ".join(outs_tuple)
+    name_str = sname.replace("-", " ").replace("_", " ")
+    desc_str = str(skill_row.get("description") or "")
+    hay = f"{name_str} {desc_str} {skill_row.get('skill_card', '')} {skill_row.get('tags', '')} {caps} {outs}"
+
+    raw_hay_toks = set(extract_capability_tokens(hay))
+    hay_toks = _expanded_token_set(hay)
+    raw_name_parts = [p for p in re.split(r"[-_\s]+", sname.lower()) if len(p) >= 2]
+    name_toks = _expanded_token_set(name_str)
+    name_desc_toks = _expanded_token_set(f"{name_str} {desc_str}")
+
+    entry = (raw_hay_toks, hay_toks, raw_name_parts, name_toks, name_desc_toks)
+    if len(_SKILL_TOKEN_CACHE) > 4096:
+        _SKILL_TOKEN_CACHE.clear()
+    _SKILL_TOKEN_CACHE[cache_key] = entry
+    return entry
 
 
 def _subtask_coverage_score(skill_row: Dict[str, Any], manifest: Dict[str, Any], subtask: SubtaskSpec, has_explicit_req: bool) -> float:
     """Proportional, name-and-description-aligned capability coverage in [0.0, 1.0]."""
+    raw_req_toks = set(extract_capability_tokens(subtask.text))
+    raw_out_toks = set(extract_capability_tokens(subtask.output)) if has_explicit_req else set()
     req_toks = _expanded_token_set(subtask.text)
     out_toks = _expanded_token_set(subtask.output) if has_explicit_req else set()
     if not req_toks and not out_toks:
         return 0.0 if has_explicit_req else 1.0
 
-    caps = " ".join(manifest.get("capabilities") or [])
-    outs = " ".join(manifest.get("outputs") or [])
-    name_str = str(skill_row["name"]).replace("-", " ").replace("_", " ")
-    desc_str = str(skill_row.get("description") or "")
-    hay = f"{name_str} {desc_str} {skill_row.get('skill_card', '')} {skill_row.get('tags', '')} {caps} {outs}"
-
-    hay_toks = _expanded_token_set(hay)
+    raw_hay_toks, hay_toks, raw_name_parts, name_toks, name_desc_toks = _get_cached_skill_tokens(skill_row, manifest)
     if not hay_toks:
         return 0.0
-
-    raw_name_parts = [p for p in re.split(r"[-_\s]+", str(skill_row["name"]).lower()) if len(p) >= 2]
-    name_toks = _expanded_token_set(name_str)
-    name_desc_toks = _expanded_token_set(f"{name_str} {desc_str}")
 
     all_query_toks = req_toks | out_toks
     overlap_all = len(req_toks & hay_toks)
     if overlap_all == 0 and len(out_toks & hay_toks) == 0:
+        return 0.0
+    # Guard against accidental secondary-synonym false positives when zero direct/stem tokens match
+    raw_and_stem_q = raw_req_toks | raw_out_toks | {st for t in (raw_req_toks | raw_out_toks) for st in _morph_stems(t)}
+    raw_and_stem_h = raw_hay_toks | {st for t in raw_hay_toks for st in _morph_stems(t)}
+    has_direct_or_format_hit = bool(raw_and_stem_q & raw_and_stem_h) or any(
+        t in _FORMAT_AND_TECH_SYNONYMS for t in (raw_req_toks | raw_out_toks)
+    )
+    if not has_direct_or_format_hit:
         return 0.0
 
     intent_ratio = min(1.0, overlap_all / max(1, min(5, len(req_toks))))
@@ -218,7 +503,10 @@ def _subtask_coverage_score(skill_row: Dict[str, Any], manifest: Dict[str, Any],
     else:
         raw_sc = 0.52 * desc_ratio + 0.26 * intent_ratio + 0.22 * name_alignment
 
-    return round(min(1.0, 0.35 + 0.65 * raw_sc), 4)
+    base_cov = min(1.0, 0.35 + 0.65 * raw_sc)
+    q_ctx = f"{subtask.text} {subtask.output if has_explicit_req else ''}".strip()
+    cov_mult, _ = _domain_specificity_factors(skill_row, q_ctx)
+    return round(min(1.0, max(0.0, base_cov * cov_mult)), 4)
 
 
 def _retrieve_and_rank_for_query(
@@ -258,13 +546,13 @@ def _retrieve_and_rank_for_query(
     dense_ranks = {n: i for i, n in enumerate(dense_order, start=1)}
 
     # FTS5 BM25 scores & 1-based ranks (using stopword-free high-IDF domain query)
-    fts_query = _build_focused_fts_query(query_text, subtask) or query_text
-    fts_hits = db.fts_search(fts_query, limit=60)
+    fts_query = _build_focused_fts_query(query_text, subtask, has_explicit_req=has_explicit_req) or query_text
+    fts_hits = db.fts_search(fts_query, limit=80)
     fts_scores = {n: float(sc) for n, sc in fts_hits if n in catalog_by_name}
     fts_order = sorted(fts_scores.keys(), key=lambda n: (-fts_scores[n], n))
     fts_ranks = {n: i for i, n in enumerate(fts_order, start=1)}
 
-    candidate_names = set(dense_order[:40]) | set(fts_ranks.keys())
+    candidate_names = set(dense_order[:60]) | set(fts_ranks.keys())
     if not candidate_names and query_vec is not None:
         candidate_names = set(dense_order[:20])
 
@@ -290,8 +578,22 @@ def _retrieve_and_rank_for_query(
         else:
             profile_fit = 0.50
 
+        q_ctx = f"{subtask.text} {subtask.output if has_explicit_req else ''}".strip()
+        _, prof_mult = _domain_specificity_factors(srow, q_ctx)
+        profile_fit = round(min(1.0, max(0.0, profile_fit * prof_mult)), 4)
+
         secs = manifest.get("sections") or []
         full_cost = int(srow.get("token_est") or sum(int(s["token_est"]) for s in secs) or 1)
+        mand_cost = full_cost
+        mand_sections = [str(s["id"]) for s in secs] or ["instructions"]
+        if len(secs) >= 2 and not no_truncation:
+            mand_only = [s for s in secs if bool(s.get("mandatory"))]
+            if mand_only:
+                mc = sum(int(s["token_est"]) for s in mand_only)
+                if 0 < mc <= token_budget:
+                    mand_cost = mc
+                    mand_sections = [str(s["id"]) for s in mand_only]
+
         if full_cost <= token_budget:
             eff_cost = full_cost
             eff_sections = [str(s["id"]) for s in secs] or ["instructions"]
@@ -306,6 +608,7 @@ def _retrieve_and_rank_for_query(
                 if sel["action"] == "ok":
                     eff_cost = int(sel["cost"])
                     eff_sections = list(sel["loaded_sections"])
+                    mand_cost = min(mand_cost, eff_cost)
                 else:
                     over_budget_matches.append({"skill": sname, "required_tokens": full_cost})
                     continue
@@ -360,6 +663,8 @@ def _retrieve_and_rank_for_query(
                 "role": str(srow.get("role") or "domain"),
                 "token_est": eff_cost,
                 "sections": eff_sections,
+                "mandatory_cost": mand_cost,
+                "mandatory_sections": mand_sections,
                 "cosine_score": round(float(cos_val), 4) if cos_val is not None else 0.0,
                 "bm25_score": round(fts_scores.get(sname, 0.0), 4),
                 "coverage": round(cov, 4),
@@ -370,6 +675,28 @@ def _retrieve_and_rank_for_query(
 
     ranked.sort(key=lambda r: (-r["score"], -r["coverage"], r["token_est"], r["skill"]))
     return ranked, query_vec
+
+
+def _passes_single_activation_gate(
+    top1: Dict[str, Any],
+    *,
+    route_min: float,
+    has_explicit_reqs: bool,
+    has_dense: bool,
+    catalog_size: int,
+) -> bool:
+    """Require genuine lexical/semantic retrieval evidence on large catalogs so out-of-domain queries abstain."""
+    if not has_dense:
+        return bool(top1["score"] >= 0.46 and top1["coverage"] > 0.0)
+    if has_explicit_reqs or catalog_size < 50:
+        eff_min = route_min - 0.08
+        return bool(top1["score"] >= eff_min and (top1["coverage"] > 0.0 or top1["cosine_score"] >= 0.56))
+    min_bm25 = 1.75 * math.log(max(3, catalog_size))
+    return bool(
+        top1["score"] >= max(0.625, route_min - 0.015)
+        and top1["coverage"] >= 0.45
+        and (top1["bm25_score"] >= min_bm25 or top1["cosine_score"] >= 0.575)
+    )
 
 
 def execute_plan_v3(
@@ -707,15 +1034,40 @@ def execute_plan_v3(
             any_combo_over_budget = False
             states = 0
 
+            def _pack_combo_within_budget(combo: List[Dict[str, Any]]) -> Optional[Tuple[int, List[Dict[str, Any]]]]:
+                total_tok = sum(int(c["token_est"]) for c in combo)
+                if total_tok <= token_budget:
+                    return total_tok, combo
+                if no_truncation:
+                    return None
+                # U16 progressive section packing across multi-skill plans: trim largest optional sections first
+                packed = [dict(c) for c in combo]
+                for idx_c in sorted(
+                    range(len(packed)),
+                    key=lambda i: int(packed[i]["token_est"]) - int(packed[i].get("mandatory_cost", packed[i]["token_est"])),
+                    reverse=True,
+                ):
+                    if total_tok <= token_budget:
+                        break
+                    cur_tok = int(packed[idx_c]["token_est"])
+                    m_tok = int(packed[idx_c].get("mandatory_cost", cur_tok))
+                    if m_tok < cur_tok:
+                        total_tok -= (cur_tok - m_tok)
+                        packed[idx_c]["token_est"] = m_tok
+                        packed[idx_c]["sections"] = list(packed[idx_c].get("mandatory_sections") or packed[idx_c]["sections"])
+                return (total_tok, packed) if total_tok <= token_budget else None
+
             def _search(step_idx: int, current: List[Dict[str, Any]], used_set: set[str], tok_sum: int, sc_sum: float) -> None:
                 nonlocal best_combo, any_combo_over_budget, states
                 if states >= 512:
                     return
                 if step_idx == len(per_sub_candidates):
                     states += 1
-                    if tok_sum <= token_budget:
-                        if best_combo is None or (round(sc_sum, 6), -tok_sum) > (round(best_combo[0], 6), -best_combo[1]):
-                            best_combo = (sc_sum, tok_sum, list(current))
+                    packed_res = _pack_combo_within_budget(current)
+                    if packed_res is not None:
+                        p_tok, p_items = packed_res
+                        if best_combo is None or (round(sc_sum, 6), -p_tok) > (round(best_combo[0], 6), -best_combo[1]):
+                            best_combo = (sc_sum, p_tok, p_items)
                     else:
                         any_combo_over_budget = True
                     return
@@ -798,9 +1150,14 @@ def execute_plan_v3(
             )
 
         # Verify graph dependencies, conflicts, max_skills, and total budget across the composed sequence
+        chosen_cost_by_skill = {st["skill"]: int(st["cost_tokens"]) for st in chosen_steps}
+        effective_graph_catalog = [
+            {**g, "tokens": chosen_cost_by_skill.get(str(g["skill"]), int(g["tokens"]))}
+            for g in graph_catalog
+        ]
         dep_res = resolve_skill_dependencies(
             [st["skill"] for st in chosen_steps],
-            graph_catalog,
+            effective_graph_catalog,
             edges=edges,
             max_skills=max_skills,
             budget=token_budget,
@@ -843,7 +1200,7 @@ def execute_plan_v3(
                         "outputs": list(m.get("outputs") or []),
                         "requires": [e["skill"] for e in (m.get("edges") or []) if e.get("relation") == "requires"],
                         "conflicts": [e["skill"] for e in (m.get("edges") or []) if e.get("relation") == "conflicts"],
-                        "tokens": int(skills_by_name.get(sn, {}).get("token_est") or 1),
+                        "tokens": chosen_cost_by_skill.get(sn, int(skills_by_name.get(sn, {}).get("token_est") or 1)),
                     }
                 )
             # Supply first skill's explicit inputs as initial user artifacts if present so downstream handoffs are strictly verified
@@ -997,19 +1354,33 @@ def execute_plan_v3(
                         winner = None
                 else:
                     judge_state = "unavailable" if jres.error else "bypassed"
-                    eff_min = (route_min - 0.08) if qvec is not None else 0.46
-                    if top1["score"] >= eff_min and (top1["coverage"] > 0.0 or top1["cosine_score"] >= 0.56):
+                    if _passes_single_activation_gate(
+                        top1,
+                        route_min=route_min,
+                        has_explicit_reqs=has_explicit_reqs,
+                        has_dense=(qvec is not None),
+                        catalog_size=len(catalog_by_name),
+                    ):
                         winner = top1
         else:
-            eff_min = (route_min - 0.08) if qvec is not None else 0.46
-            if top1["score"] >= eff_min and (top1["coverage"] > 0.0 or top1["cosine_score"] >= 0.56):
+            if _passes_single_activation_gate(
+                top1,
+                route_min=route_min,
+                has_explicit_reqs=has_explicit_reqs,
+                has_dense=(qvec is not None),
+                catalog_size=len(catalog_by_name),
+            ):
                 winner = top1
 
     if winner is not None:
         top3 = [winner["skill"], *[s for s in top3 if s != winner["skill"]]][:3]
+        effective_single_graph = [
+            {**g, "tokens": int(winner["token_est"]) if str(g["skill"]) == winner["skill"] else int(g["tokens"])}
+            for g in graph_catalog
+        ]
         dep_res = resolve_skill_dependencies(
             [winner["skill"]],
-            graph_catalog,
+            effective_single_graph,
             edges=edges,
             max_skills=max_skills,
             budget=token_budget,

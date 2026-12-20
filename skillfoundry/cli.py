@@ -415,7 +415,7 @@ def _cmd_schedule(cfg: FoundryConfig, args: argparse.Namespace) -> int:
         "/ST",
         hhmm,
         "/TR",
-        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{script}"',
+        f'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{script}"',
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:

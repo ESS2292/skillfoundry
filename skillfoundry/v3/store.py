@@ -225,6 +225,48 @@ class V3Store:
             )
             return int(cur.rowcount) > 0
 
+    def batch_apply_enrichment(
+        self,
+        *,
+        edges: Sequence[Tuple[str, int, str, str, int, Optional[Dict[str, Any]]]],
+        manifests: Sequence[Tuple[str, int, Dict[str, Any]]],
+    ) -> int:
+        """Atomically upsert enriched edges and manifests in a single SQLite transaction."""
+        for skill, _, _, peer, _, _ in edges:
+            if skill == peer:
+                raise V3Error("INVALID", f"Self-edge forbidden on skill '{skill}'.")
+        updated = 0
+        with self._connect() as conn:
+            if edges:
+                conn.executemany(
+                    """
+                    INSERT INTO sf3_edges(skill, version, relation, peer, peer_version, contract_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(skill, version, relation, peer, peer_version) DO UPDATE SET
+                        contract_json = excluded.contract_json
+                    """,
+                    [
+                        (
+                            s,
+                            int(v),
+                            rel,
+                            peer,
+                            int(pv),
+                            json.dumps(contract or {}, sort_keys=True, separators=(",", ":")),
+                        )
+                        for s, v, rel, peer, pv, contract in edges
+                    ],
+                )
+            for s, v, manifest in manifests:
+                manifest_str = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                cur = conn.execute(
+                    "UPDATE sf3_revisions SET manifest_json = ? WHERE skill = ? AND version = ?",
+                    (manifest_str, s, int(v)),
+                )
+                if int(cur.rowcount) > 0:
+                    updated += 1
+        return updated
+
     # ── Decisions, Items, Results, Lessons (302_decisions.sql) ────────────────
 
     def get_existing_decision_by_request(

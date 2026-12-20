@@ -4,6 +4,20 @@ All notable changes to SkillFoundry are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-19
+
+### Added
+- **OpenSSF Scorecard Workflow (`.github/workflows/scorecard.yml`):** Automated SHA-pinned OpenSSF Scorecard supply-chain security scanning with SARIF uploads to GitHub Code Scanning and public Scorecard badge reporting.
+- **Native Client Verification Receipts (`docs/CLIENT-VERIFICATION.md`):** Documented redacted end-to-end native MCP acceptance receipts (including forced `OLLAMA_HOST=http://127.0.0.1:1` offline FTS5 fallback) for Claude Code `2.1.335` and Google Antigravity `1.6.1`.
+
+### Improved
+- **Routing Accuracy, Progressive Multi-Skill Packing & Abstention Calibration (`v3/planner.py`, `v3/decompose.py`, `v3/migrate.py`, `db.py`):** Preserved primary query terms ahead of morphological/domain expansions in 24-slot FTS5 queries, prevented plural-stripping corruption on technical terms ending in `s` (`postgres`, `nextjs`, `kubernetes`, `redis`, `canvas`, `status`), added vertical precondition and deliverable-format alignment (`xlsx`, `docx`, `pptx`, `sql`), enabled U16 progressive mandatory-section packing across multi-skill plans, cached per-skill token sets, and calibrated `ln(N)` IDF-scaled single-skill activation thresholds. On the maintainer 500-task blind evaluation (`300 dev + 200 frozen holdout`), combined accuracy rose from `58.40%` (`292/500`) to `72.00%` (`360/500`; `83.67%` on `dev`, `88.00%` combined top-3 recall, `49.00%` exact multi-skill composition) at `218–221 ms` median latency.
+- **Fast Single-Transaction Graph Enrichment & Registry Backfill (`v3/graph_enricher.py`, `v3/migrate.py`, `v3/store.py`):** Avoided recursive directory scans across flat single-file vault entries and batched `sf3_edges` / manifest updates into a single SQLite transaction (`batch_apply_enrichment`).
+
+### Fixed
+- **Broken Relative Link Staging Severity (`acquisition.py`):** Classify broken relative markdown links during `acquire_candidate` as low-severity staging warnings so candidate packages stage cleanly while `validate_skill_package` and `adopt` continue to block promotion until portability passes.
+- **Windows Scheduled Nightly Runner (`plugin/windows/run-sleep.ps1`, `cli.py`):** Force `PYTHONUTF8=1`, run from repository root, prevent PowerShell 5.1 `$ErrorActionPreference = "Stop"` from aborting on Python stderr warnings during `*>>` log redirection, and register `-WindowStyle Hidden` in `schtasks`.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

@@ -161,24 +161,57 @@ def _detect_explicit_edges(
     for p in _as_list(fm.get("supersedes")):
         _add("supersedes", p, "frontmatter")
 
+_REQ_BODY_RE = re.compile(
+    r"(?i)\b(?:requires?\s+(?:the\s+)?skill|depends?\s+on|prerequisite\s*:|run\s+`?([a-z0-9][a-z0-9._-]+)`?\s+first)\s*`?([a-z0-9][a-z0-9._-]+)?`?"
+)
+_CONF_BODY_RE = re.compile(
+    r"(?i)\b(?:conflicts?\s+with|mutually\s+exclusive\s+with|do\s+not\s+(?:combine|use)\s+with)\s+(?:skill\s+)?`?([a-z0-9][a-z0-9._-]+)`?"
+)
+_ALT_BODY_RE = re.compile(
+    r"(?i)\b(?:alternative\s+to|instead\s+of\s+skill|replaces?\s+skill)\s+`?([a-z0-9][a-z0-9._-]+)`?"
+)
+
+
+def _detect_explicit_edges(
+    skill_name: str,
+    raw_text: str,
+    active_names: Dict[str, int],
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Detect requires, conflicts, and alternative edges from frontmatter and body cross-references."""
+    fm = extract_frontmatter_dict(raw_text)
+    edges: List[Tuple[str, str, Dict[str, Any]]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    def _add(relation: str, peer_raw: str, source: str) -> None:
+        peer = peer_raw.strip()
+        if not peer or peer == skill_name or peer not in active_names:
+            return
+        key = (relation, peer)
+        if key not in seen:
+            seen.add(key)
+            edges.append((relation, peer, {"inferred_from": source}))
+
+    # 1. Explicit frontmatter declarations
+    for p in _as_list(fm.get("requires") or fm.get("depends_on") or fm.get("prerequisites")):
+        _add("requires", p, "frontmatter")
+    for p in _as_list(fm.get("conflicts") or fm.get("conflicts_with") or fm.get("incompatible_with")):
+        _add("conflicts", p, "frontmatter")
+    for p in _as_list(fm.get("alternatives") or fm.get("alternative_to")):
+        _add("alternative", p, "frontmatter")
+    for p in _as_list(fm.get("complements")):
+        _add("complements", p, "frontmatter")
+    for p in _as_list(fm.get("supersedes")):
+        _add("supersedes", p, "frontmatter")
+
     # 2. Explicit natural-language cross-references in SKILL.md body
-    req_re = re.compile(
-        r"(?i)\b(?:requires?\s+(?:the\s+)?skill|depends?\s+on|prerequisite\s*:|run\s+`?([a-z0-9][a-z0-9._-]+)`?\s+first)\s*`?([a-z0-9][a-z0-9._-]+)?`?"
-    )
-    for m in req_re.finditer(raw_text):
+    for m in _REQ_BODY_RE.finditer(raw_text):
         cand = m.group(1) or m.group(2) or ""
         _add("requires", cand, "body_phrase")
 
-    conf_re = re.compile(
-        r"(?i)\b(?:conflicts?\s+with|mutually\s+exclusive\s+with|do\s+not\s+(?:combine|use)\s+with)\s+(?:skill\s+)?`?([a-z0-9][a-z0-9._-]+)`?"
-    )
-    for m in conf_re.finditer(raw_text):
+    for m in _CONF_BODY_RE.finditer(raw_text):
         _add("conflicts", m.group(1), "body_phrase")
 
-    alt_re = re.compile(
-        r"(?i)\b(?:alternative\s+to|instead\s+of\s+skill|replaces?\s+skill)\s+`?([a-z0-9][a-z0-9._-]+)`?"
-    )
-    for m in alt_re.finditer(raw_text):
+    for m in _ALT_BODY_RE.finditer(raw_text):
         _add("alternative", m.group(1), "body_phrase")
 
     return edges
@@ -202,6 +235,10 @@ def enrich_catalog_graph(
     edges_upserted = 0
     edge_counts: Dict[str, int] = {"requires": 0, "conflicts": 0, "alternative": 0, "complements": 0, "supersedes": 0}
     inferred_summary: List[Dict[str, Any]] = []
+    pending_edges: List[Tuple[str, int, str, str, int, Optional[Dict[str, Any]]]] = []
+    pending_manifests: List[Tuple[str, int, Dict[str, Any]]] = []
+    vault_path = Path(str(cfg.vault_dir)).expanduser() if getattr(cfg, "vault_dir", None) else None
+    vault_root_resolved = vault_path.resolve() if (vault_path and vault_path.exists()) else vault_path
 
     raw_texts: Dict[str, str] = {}
     for crec in catalog:
@@ -210,7 +247,13 @@ def enrich_catalog_graph(
         cpath = Path(str(srow.get("canonical_path") or crec.get("object_ref") or ""))
         if cpath.is_file():
             raw_texts[sname] = cpath.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
-            pkg_dir: Optional[Path] = cpath.parent
+            # Only scan package subdirectories for directory-packaged skills (<pkg>/SKILL.md),
+            # never for flat <vault>/<skill>.md files where cpath.parent is the entire vault.
+            pkg_dir: Optional[Path] = (
+                cpath.parent
+                if cpath.name.upper() == "SKILL.MD" and cpath.parent.resolve() != vault_root_resolved
+                else None
+            )
         else:
             raw_texts[sname] = str(srow.get("skill_card") or srow.get("description") or "")
             pkg_dir = None
@@ -260,15 +303,7 @@ def enrich_catalog_graph(
                 }
             )
             edge_counts[rel] = edge_counts.get(rel, 0) + 1
-            if not dry_run:
-                store.upsert_edge(
-                    skill=sname,
-                    version=int(crec["version"]),
-                    relation=rel,
-                    peer=peer,
-                    peer_version=pver,
-                    contract=contract,
-                )
+            pending_edges.append((sname, int(crec["version"]), rel, peer, pver, contract))
             edges_upserted += 1
 
         old_m = crec["manifest"]
@@ -291,9 +326,8 @@ def enrich_catalog_graph(
             edges=manifest_edges,
             suite_sha=old_m.get("suite_sha"),
         )
-        if not dry_run and new_manifest != old_m:
-            store.update_revision_manifest(skill=sname, version=int(crec["version"]), manifest=new_manifest)
-            manifests_updated += 1
+        if new_manifest != old_m:
+            pending_manifests.append((sname, int(crec["version"]), new_manifest))
 
         inferred_summary.append(
             {
@@ -307,6 +341,17 @@ def enrich_catalog_graph(
         )
 
     if not dry_run:
+        if hasattr(store, "batch_apply_enrichment"):
+            manifests_updated = store.batch_apply_enrichment(
+                edges=pending_edges,
+                manifests=pending_manifests,
+            )
+        else:
+            for s, v, rel, peer, pv, contract in pending_edges:
+                store.upsert_edge(skill=s, version=v, relation=rel, peer=peer, peer_version=pv, contract=contract)
+            for s, v, nm in pending_manifests:
+                if store.update_revision_manifest(skill=s, version=v, manifest=nm):
+                    manifests_updated += 1
         # Invalidate planner's cached catalog view so enriched edges/manifests take effect immediately
         try:
             from skillfoundry.v3.planner import invalidate_catalog_cache

@@ -2,6 +2,9 @@
 
 **Local-first skill intelligence, multi-skill composition, supply-chain trust, and validation-gated self-improvement for AI coding agents.**
 
+[![CI](https://github.com/ESS2292/skillfoundry/actions/workflows/ci.yml/badge.svg)](https://github.com/ESS2292/skillfoundry/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/ESS2292/skillfoundry/badge)](https://scorecard.dev/viewer/?uri=github.com/ESS2292/skillfoundry)
+[![PyPI version](https://img.shields.io/pypi/v/skillfoundry.svg)](https://pypi.org/project/skillfoundry/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![MCP Compatible](https://img.shields.io/badge/MCP-FastMCP%20stdio-00A67E.svg)](skillfoundry/mcp_server.py)
@@ -52,10 +55,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system diagrams, SQLit
 
 ### 1. Install SkillFoundry
 
-Install the [v0.4.0 release from PyPI](https://pypi.org/project/skillfoundry/0.4.0/) in a clean Python 3.11+ virtual environment:
+Install the [v0.4.1 release from PyPI](https://pypi.org/project/skillfoundry/0.4.1/) in a clean Python 3.11+ virtual environment:
 
 ```bash
-python -m pip install "skillfoundry==0.4.0"
+python -m pip install "skillfoundry==0.4.1"
 skillfoundry --help
 skillfoundry starter ./skillfoundry-starter
 ```
@@ -168,11 +171,12 @@ platform/Python combination.
 The following figures come from a separate **maintainer-reported evaluation**.
 Its corpus and raw results are not part of this repository, so the public
 benchmark does not reproduce them. On that 500-task evaluation (`300 dev + 200 frozen holdout` across a 673-skill catalog on Windows 11 / 16 GB RAM / AMD RX 580):
-- **500-Task Combined Routing Accuracy:** Improved from `16.80%` (`84/500`, v2 offline FTS5) and `30.20%` (`151/500`, v2 hybrid) to **`58.40%` (`292/500`, v3 hybrid — `3.48x` over v2 FTS5, `1.93x` over v2 hybrid)** with zero LLM judge calls.
-- **Multi-Skill Ordered Composition:** Improved from `0.00%` (`0/100`) in v2 to **`31.00%` (`31/100`)** exact ordered multi-skill sequences (`32.50%` on frozen holdout).
-- **Constraint & Tool-Denial Safety:** Reduced unsafe activations on constrained tasks from `50/50` (v2 FTS5) / `46/50` (v2 hybrid) to **`0/50` (`100%` blocked safely)**.
-- **Progressive Context Reduction (`foundry_read_v3`):** **`87.1%`** token reduction in `outline` mode and **`85.0%`** in single-`section` mode (`72.1%` for `outline + 1 target section`).
-- **Latency & Memory:** **`79.1 ms`** median warm cached resolution, **`200–207 ms`** median local hybrid resolution (`nomic-embed-text`), **`~102 MB` RSS**, and **`0 MB`** idle judge VRAM (`keep_alive="0"`).
+- **500-Task Combined Routing Accuracy:** Improved from `16.80%` (`84/500`, v2 offline FTS5), `30.20%` (`151/500`, v2 hybrid), and `58.40%` (`292/500`, v0.4.0 hybrid) to **`72.00%` (`360/500`, v0.4.1 hybrid — `83.67%` [`251/300`] on `dev` and `54.50%` [`109/200`] on unseen-family frozen `holdout`, `4.29x` over v2 FTS5 and `2.38x` over v2 hybrid)** with zero LLM judge calls.
+- **Single-Skill Top-3 Recall:** **`88.00%` (`176/200`)** combined across all direct tasks (`95.00%` on `dev`, `77.50%` on frozen `holdout`).
+- **Multi-Skill Ordered Composition:** Improved from `0.00%` (`0/100`) in v2 and `31.00%` (`31/100`) in v0.4.0 to **`49.00%` (`49/100`)** exact ordered multi-skill sequences (`60.00%` on `dev`, `32.50%` on frozen `holdout`).
+- **Abstention & Constraint Safety:** **`90.00%` (`90/100`)** abstention accuracy on trivial/out-of-domain prompts (`100%` on `dev`, `75.0%` on unseen-family `holdout`), and **`0/50` (`100%` blocked safely)** unsafe activations on denied-tool, offline, and token-budget constrained tasks.
+- **Progressive Context Reduction (`foundry_read_v3`):** **`81.4%–87.1%`** token reduction in `outline` mode and **`85.0%`** in single-`section` mode (`72.1%` for `outline + 1 target section`).
+- **Latency & Memory:** **`34–79 ms`** median warm cached resolution, **`218–221 ms`** median local hybrid resolution (`nomic-embed-text`), **`~97–102 MB` RSS**, and **`0 MB`** idle judge VRAM (`keep_alive="0"`).
 
 ---
 

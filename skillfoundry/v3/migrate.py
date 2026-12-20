@@ -120,11 +120,21 @@ def backfill_v2_registry(
 
     revisions_added = 0
     heads_upserted = 0
+    vault_path = Path(str(cfg.vault_dir)).expanduser() if getattr(cfg, "vault_dir", None) else None
+    vault_root_resolved = vault_path.resolve() if (vault_path and vault_path.exists()) else vault_path
     try:
         with conn:
             prov_map = {
                 str(r["skill_name"]): dict(r)
                 for r in conn.execute("SELECT * FROM skill_provenance").fetchall()
+            }
+            existing_revs = {
+                (str(r["skill"]), int(r["version"])): str(r["package_sha"])
+                for r in conn.execute("SELECT skill, version, package_sha FROM sf3_revisions").fetchall()
+            }
+            existing_heads = {
+                str(r["skill"]): (int(r["version"]), str(r["package_sha"]), str(r["state"]))
+                for r in conn.execute("SELECT skill, version, package_sha, state FROM sf3_heads").fetchall()
             }
 
             def _backfill_one(
@@ -138,10 +148,43 @@ def backfill_v2_registry(
                 state: str,
             ) -> None:
                 nonlocal revisions_added, heads_upserted
+                existing_pkg_sha = existing_revs.get((name, version))
+                if existing_pkg_sha is not None:
+                    pkg_sha = existing_pkg_sha
+                    head_tuple = existing_heads.get(name)
+                    if head_tuple == (version, pkg_sha, state):
+                        return
+                    if head_tuple is None:
+                        conn.execute(
+                            """
+                            INSERT INTO sf3_heads(skill, version, package_sha, state, generation, updated_ms)
+                            VALUES (?, ?, ?, ?, 1, ?)
+                            """,
+                            (name, version, pkg_sha, state, ts_ms),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE sf3_heads
+                            SET version = ?, package_sha = ?, state = ?, generation = generation + 1, updated_ms = ?
+                            WHERE skill = ?
+                            """,
+                            (version, pkg_sha, state, ts_ms, name),
+                        )
+                    existing_heads[name] = (version, pkg_sha, state)
+                    heads_upserted += 1
+                    return
+
                 sp = Path(skill_path_str)
                 if sp.is_file():
                     raw_text = sp.read_text(encoding="utf-8", errors="replace")
-                    pkg_sha, entry_sha, files = compute_dir_digests(sp.parent)
+                    if sp.name.upper() == "SKILL.MD" and (
+                        vault_root_resolved is None or sp.parent.resolve() != vault_root_resolved
+                    ):
+                        pkg_sha, entry_sha, files = compute_dir_digests(sp.parent)
+                    else:
+                        raw_bytes = sp.read_bytes()
+                        pkg_sha, entry_sha, files = compute_package_digests([("SKILL.md", raw_bytes)])
                 else:
                     # Pure metadata fallback (e.g., in-memory or offline catalog replay without disk files)
                     raw_text = f"---\nname: {name}\ndescription: {card_or_desc[:200]}\n---\n# {name}\n{card_or_desc}\n"
@@ -153,7 +196,27 @@ def backfill_v2_registry(
 
                 sections = parse_markdown_sections(raw_text)
                 if token_est > 0 and len(sections) == 1:
-                    sections[0]["token_est"] = max(1, int(token_est))
+                    if not sp.is_file() and token_est > 1000:
+                        # Metadata-only catalog entries represent multi-section SKILL.md files where
+                        # the core overview/instructions section is mandatory and reference sections are progressive (U16).
+                        core_tok = min(int(token_est), max(250, min(1200, int(token_est) // 5)))
+                        ref_tok = max(1, int(token_est) - core_tok)
+                        sections = [
+                            {
+                                **sections[0],
+                                "token_est": core_tok,
+                                "mandatory": True,
+                            },
+                            {
+                                "id": "reference",
+                                "heading": "Reference",
+                                "mandatory": False,
+                                "token_est": ref_tok,
+                                "content": "",
+                            },
+                        ]
+                    else:
+                        sections[0]["token_est"] = max(1, int(token_est))
 
                 prov = prov_map.get(name, {})
                 lic = str(prov.get("license") or "").strip() or "UNKNOWN"
@@ -179,36 +242,30 @@ def backfill_v2_registry(
                     capabilities=_infer_capabilities_from_row({"name": name, "tags": tags_str}),
                 )
 
-                existing_rev = conn.execute(
-                    "SELECT package_sha FROM sf3_revisions WHERE skill = ? AND version = ?",
-                    (name, version),
-                ).fetchone()
-                if existing_rev is None:
-                    conn.execute(
-                        """
-                        INSERT INTO sf3_revisions(
-                            skill, version, package_sha, entry_sha, git_oid, object_ref,
-                            source_revision, manifest_json, created_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            name,
-                            version,
-                            pkg_sha,
-                            entry_sha,
-                            "v2-backfill",
-                            str(sp),
-                            src_rev,
-                            json.dumps(manifest, sort_keys=True, separators=(",", ":")),
-                            ts_ms,
-                        ),
-                    )
-                    revisions_added += 1
-                else:
-                    pkg_sha = str(existing_rev["package_sha"])
+                conn.execute(
+                    """
+                    INSERT INTO sf3_revisions(
+                        skill, version, package_sha, entry_sha, git_oid, object_ref,
+                        source_revision, manifest_json, created_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        name,
+                        version,
+                        pkg_sha,
+                        entry_sha,
+                        "v2-backfill",
+                        str(sp),
+                        src_rev,
+                        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+                        ts_ms,
+                    ),
+                )
+                existing_revs[(name, version)] = pkg_sha
+                revisions_added += 1
 
-                head = conn.execute("SELECT version, package_sha, state, generation FROM sf3_heads WHERE skill = ?", (name,)).fetchone()
-                if head is None:
+                head_tuple = existing_heads.get(name)
+                if head_tuple is None:
                     conn.execute(
                         """
                         INSERT INTO sf3_heads(skill, version, package_sha, state, generation, updated_ms)
@@ -216,8 +273,9 @@ def backfill_v2_registry(
                         """,
                         (name, version, pkg_sha, state, ts_ms),
                     )
+                    existing_heads[name] = (version, pkg_sha, state)
                     heads_upserted += 1
-                elif (int(head["version"]), str(head["package_sha"]), str(head["state"])) != (version, pkg_sha, state):
+                elif head_tuple != (version, pkg_sha, state):
                     conn.execute(
                         """
                         UPDATE sf3_heads
@@ -226,6 +284,7 @@ def backfill_v2_registry(
                         """,
                         (version, pkg_sha, state, ts_ms, name),
                     )
+                    existing_heads[name] = (version, pkg_sha, state)
                     heads_upserted += 1
 
             active_names = {str(s["name"]) for s in active_skills}

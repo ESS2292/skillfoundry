@@ -507,9 +507,10 @@ def inspect_candidate(
     )
     if not trust_res.eligible_for_review and trust_res.reason in ("security", "digest", "quarantine"):
         for issue in trust_res.issues:
+            sev = "low" if issue.startswith("Broken relative reference in SKILL.md:") else "high"
             findings.append(
                 PolicyFinding(
-                    severity="high",
+                    severity=sev,
                     code=f"trust_{trust_res.reason}",
                     detail=issue,
                 )

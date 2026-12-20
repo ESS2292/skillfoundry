@@ -28,14 +28,14 @@ def _sanitize_fts_query(text: str) -> str:
     tokens = re.findall(r"[A-Za-z0-9_]{2,}", text.lower())
     if not tokens:
         return ""
-    # Deduplicate preserving order, limit to 16 terms for fast BM25 matching
+    # Deduplicate preserving order, limit to 24 terms for rich BM25 matching with synonyms
     seen: set[str] = set()
     uniq: List[str] = []
     for tok in tokens:
         if tok not in seen:
             seen.add(tok)
             uniq.append(f'"{tok}"')
-        if len(uniq) >= 16:
+        if len(uniq) >= 24:
             break
     return " OR ".join(uniq)
 
