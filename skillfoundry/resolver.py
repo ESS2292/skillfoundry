@@ -326,7 +326,8 @@ def resolve_task(
                         staging_dir=acq.staging_dir,
                         run_id=acq.run_id,
                     )
-            if blocked_decisions and all(d["status"] == "BLOCKED" for d in blocked_decisions):
+            acq_decisions = [d for d in blocked_decisions if "status" in d]
+            if acq_decisions and all(d.get("status") == "BLOCKED" for d in acq_decisions):
                 return ResolutionResult(
                     status="BLOCKED",
                     job_id=job_id,

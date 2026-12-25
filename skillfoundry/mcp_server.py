@@ -1422,13 +1422,19 @@ async def foundry_plan(params: PlanInput) -> str:
         if nested_max is not None
         else int(params.max_skills)
     )
-    denied = sorted({str(t).strip().lower() for t in list(nested.get("denied_tools") or []) + list(params.denied_tools or []) if str(t).strip()})
+    nested_denied = nested.get("denied_tools")
+    if isinstance(nested_denied, str):
+        return json.dumps({"error": "Invalid constraints.denied_tools: expected a list of tool names, not a string."}, indent=2)
+    nested_allowed_raw = nested.get("allowed_tools")
+    if isinstance(nested_allowed_raw, str):
+        return json.dumps({"error": "Invalid constraints.allowed_tools: expected a list of tool names, not a string."}, indent=2)
+    denied = sorted({str(t).strip().lower() for t in list(nested_denied or []) + list(params.denied_tools or []) if str(t).strip()})
     if denied:
         merged_constraints["denied_tools"] = denied
     has_top_allowed = "allowed_tools" in params.model_fields_set and params.allowed_tools is not None
-    has_nested_allowed = "allowed_tools" in nested and nested.get("allowed_tools") is not None
+    has_nested_allowed = "allowed_tools" in nested and nested_allowed_raw is not None
     top_allowed = [str(t).strip().lower() for t in (params.allowed_tools or []) if str(t).strip()]
-    nested_allowed = [str(t).strip().lower() for t in (nested.get("allowed_tools") or []) if str(t).strip()]
+    nested_allowed = [str(t).strip().lower() for t in (nested_allowed_raw or []) if str(t).strip()]
     if has_top_allowed and has_nested_allowed and (top_allowed or nested_allowed):
         merged_constraints["allowed_tools"] = sorted(set(top_allowed) & set(nested_allowed))
         merged_constraints["allowed_tools_restricted"] = True
@@ -1437,6 +1443,10 @@ async def foundry_plan(params: PlanInput) -> str:
         merged_constraints["allowed_tools_restricted"] = True
 
     if mode == "pinned":
+        eff_allowed = list(merged_constraints.get("allowed_tools", []))
+        if merged_constraints.get("allowed_tools_restricted") and not eff_allowed:
+            # Disjoint allowlists must exclude every tool-dependent candidate while still permitting tool-free skills
+            eff_allowed = ["__none__"]
         payload = {
             "request_id": params.request_id,
             "workspace": params.workspace,
@@ -1444,7 +1454,7 @@ async def foundry_plan(params: PlanInput) -> str:
             "model": params.model,
             "intent": params.intent,
             "requirements": [r.model_dump() for r in (params.structured_requirements or [])],
-            "allowed_tools": merged_constraints.get("allowed_tools", []),
+            "allowed_tools": eff_allowed,
             "denied_tools": merged_constraints.get("denied_tools", []),
             "offline": merged_constraints["offline"],
             "allow_discover": merged_constraints["allow_discover"],

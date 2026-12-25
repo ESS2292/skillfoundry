@@ -71,39 +71,64 @@ def _skill_covers_req(skill: Dict[str, Any], req: str) -> bool:
     return (overlap / len(rtoks)) >= 0.60 or (len(rtoks) >= 4 and overlap >= 3)
 
 
+_TOOL_META_CACHE: Dict[tuple[str, int, int], set[str]] = {}
+
+
+def _parse_tool_list(raw: Any) -> set[str]:
+    if isinstance(raw, str):
+        parts = re.split(r"[,\s]+", raw.strip())
+        return {p.strip().lower() for p in parts if p.strip()}
+    if isinstance(raw, (list, tuple, set)):
+        out: set[str] = set()
+        for item in raw:
+            s = str(item).strip().lower()
+            if s:
+                out.add(s)
+        return out
+    return set()
+
+
 def _skill_required_tools(row: Dict[str, Any]) -> set[str]:
-    """Extract declared required_tools from a skill's frontmatter (lowercased)."""
+    """Extract declared required_tools / allowed-tools from frontmatter (lowercased, mtime-cached)."""
     from pathlib import Path
 
     raw_tools = row.get("required_tools")
-    if isinstance(raw_tools, (list, tuple, set)):
-        return {str(t).strip().lower() for t in raw_tools if str(t).strip()}
+    if isinstance(raw_tools, (list, tuple, set, str)):
+        return _parse_tool_list(raw_tools)
     cpath = row.get("canonical_path")
-    if not cpath or not Path(str(cpath)).is_file():
+    if not cpath:
         return set()
+    p = Path(str(cpath))
     try:
-        text = Path(str(cpath)).read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+        st = p.stat()
+    except OSError:
+        return set()
+    cache_key = (str(p), st.st_mtime_ns, st.st_size)
+    cached = _TOOL_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
     except Exception:
         return set()
-    if not text.startswith("---"):
-        return set()
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return set()
-    try:
-        import yaml
+    result: set[str] = set()
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            try:
+                import yaml
 
-        meta = yaml.safe_load(parts[1]) or {}
-    except Exception:
-        return set()
-    if not isinstance(meta, dict):
-        return set()
-    rt = meta.get("required_tools")
-    if isinstance(rt, str):
-        return {rt.strip().lower()} if rt.strip() else set()
-    if isinstance(rt, (list, tuple, set)):
-        return {str(t).strip().lower() for t in rt if str(t).strip()}
-    return set()
+                meta = yaml.safe_load(parts[1]) or {}
+            except Exception:
+                meta = {}
+            if isinstance(meta, dict):
+                result |= _parse_tool_list(meta.get("required_tools"))
+                result |= _parse_tool_list(meta.get("allowed-tools"))
+                result |= _parse_tool_list(meta.get("allowed_tools"))
+    if len(_TOOL_META_CACHE) > 4096:
+        _TOOL_META_CACHE.clear()
+    _TOOL_META_CACHE[cache_key] = result
+    return result
 
 
 def skill_allowed_by_tools(
@@ -151,21 +176,13 @@ def compose_skills(
         parts = [p.strip() for p in re.split(r"\b(?:and then|then|plus|and also|;)\b|,", intent) if len(p.strip()) >= 8]
         reqs = parts[:4] if len(parts) > 1 else [intent]
 
-    all_skills = {
-        s["name"]: s
-        for s in db.list_all_skills(include_embeddings=True)
-        if skill_allowed_by_tools(
-            s,
-            allowed_tools=allowed_tools or (),
-            denied_tools=denied_tools or (),
-            allowed_restricted=allowed_restricted,
-        )[0]
-    }
+    has_tool_filter = bool(denied_tools or allowed_tools or allowed_restricted)
+    all_skills = {s["name"]: s for s in db.list_all_skills(include_embeddings=True)}
     if not all_skills:
         return CompositionResult(
             status="INSUFFICIENT",
             missing_requirements=reqs,
-            reason="Vault index has no permitted skills matching tool constraints.",
+            reason="Vault index is empty.",
         )
 
     # Gather candidate pool across overall intent + each individual requirement
@@ -182,6 +199,16 @@ def compose_skills(
             continue
 
     pool = [all_skills[n] for n in pool_names if n in all_skills]
+    if has_tool_filter:
+        pool = [
+            s for s in pool
+            if skill_allowed_by_tools(
+                s,
+                allowed_tools=allowed_tools or (),
+                denied_tools=denied_tools or (),
+                allowed_restricted=allowed_restricted,
+            )[0]
+        ]
     if not pool:
         return CompositionResult(
             status="INSUFFICIENT",
