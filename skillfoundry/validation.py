@@ -205,6 +205,7 @@ def validate_skill_package(
     target_type: str = "package",
     client: Optional[ValidationLLMClient] = None,
     run_behavioral: bool = False,
+    allow_execution: bool = False,
     eval_prompts: Optional[List[str]] = None,
 ) -> ValidationReport:
     """Run deterministic schema, security, portability, redundancy, and baseline comparison checks."""
@@ -340,15 +341,20 @@ def validate_skill_package(
     behavioral_ok = True
     sandbox_ok = True
 
-    # Run isolated subprocess/static sandbox suite whenever scripts or tests/cases.json are present (only if security passed)
+    # Routine validation is strictly static and offline: never execute untrusted package scripts by default.
     sandbox_res = None
     if security_ok:
         has_tests_or_scripts = (pkg / "tests" / "cases.json").is_file() or any(
             p.is_file() and p.suffix.lower() in SCRIPT_EXTS for p in pkg.rglob("*")
         )
         if has_tests_or_scripts:
-            sandbox_res = run_sandbox_suite(pkg)
-            if sandbox_res.ran:
+            if not allow_execution:
+                warnings.append(
+                    "Static validation only: package scripts/tests were not executed (unrun; pending human review)."
+                )
+            else:
+                sandbox_res = run_sandbox_suite(pkg)
+            if sandbox_res is not None and sandbox_res.ran:
                 for sc in sandbox_res.cases:
                     test_cases.append(
                         {
