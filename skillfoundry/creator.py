@@ -322,24 +322,18 @@ def create_skill(
             validation=val.to_dict(),
         )
 
-    promo = promote_staged_package(
-        db,
-        cfg,
-        staging_dir=stage_dir,
-        skill_name=val.target_name,
-        ollama_client=ollama_client or client,
-    )
+    # Independent human approval is required for live vault installation (Revision 5 / Section 2).
+    # Automated creation always stops at staging even when promote=True.
     return CreationResult(
-        status="CREATED",
+        status="PENDING_REVIEW",
         skill_name=val.target_name,
         run_id=run_id,
         staging_dir=str(stage_dir),
         passed=True,
-        promoted=True,
+        promoted=False,
         baseline_score=val.baseline_score,
         candidate_score=val.candidate_score,
         delta_score=val.delta_score,
         validation=val.to_dict(),
-        vault_path=promo["vault_path"],
-        vault_commit=promo.get("vault_commit"),
+        issues=["Held in staging: independent human approval is required before installing into the live vault."],
     )

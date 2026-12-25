@@ -30,8 +30,12 @@ def _locate_candidate_package(
     skill: str,
     run_id: str,
     candidate_sha: str,
-) -> Tuple[Optional[Path], Optional[str]]:
-    """Locate staged candidate package directory or single proposed SKILL.md for an evaluation."""
+) -> Tuple[Optional[Path], Optional[str], Optional[str]]:
+    """Locate staged candidate package or file and verify its SHA-256 matches candidate_sha.
+
+    Returns (pkg_dir, skill_text, error_reason). Never returns unverified content on digest mismatch.
+    """
+    expected = (candidate_sha or "").strip().lower()
     if cfg.staging_path.exists():
         for run in list_staged_runs(cfg):
             if run_id and run["run_id"] != run_id:
@@ -43,12 +47,21 @@ def _locate_candidate_package(
                 if row.get("package_dir"):
                     pkg = stage_dir / row["package_dir"]
                     if pkg.is_dir():
-                        return pkg, (pkg / "SKILL.md").read_text(encoding="utf-8", errors="replace") if (pkg / "SKILL.md").is_file() else ""
+                        actual_pkg_sha, _, _ = compute_dir_digests(pkg)
+                        smd = pkg / "SKILL.md"
+                        actual_file_sha = hashlib.sha256(smd.read_bytes()).hexdigest().lower() if smd.is_file() else ""
+                        if expected and expected not in (actual_pkg_sha.lower(), actual_file_sha):
+                            return None, None, f"candidate_digest_mismatch: expected {expected[:12]}, got pkg={actual_pkg_sha[:12]}"
+                        return pkg, smd.read_text(encoding="utf-8", errors="replace") if smd.is_file() else "", None
                 if row.get("proposed_file"):
                     pf = stage_dir / row["proposed_file"]
                     if pf.is_file():
-                        return None, pf.read_text(encoding="utf-8", errors="replace")
-    return None, None
+                        raw_bytes = pf.read_bytes()
+                        actual_file_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+                        if expected and expected != actual_file_sha:
+                            return None, None, f"candidate_digest_mismatch: expected {expected[:12]}, got file={actual_file_sha[:12]}"
+                        return None, raw_bytes.decode("utf-8", errors="replace"), None
+    return None, None, "candidate_not_found"
 
 
 def _locate_baseline_skill(db: FoundryDB, skill: str) -> Tuple[Optional[Path], str]:
@@ -222,6 +235,7 @@ def run_single_evaluation(
     reviewer: str = "independent-eval-worker",
     stage_approval_reviewer: Optional[str] = None,
     approval_ttl_ms: int = 86_400_000,
+    allow_execution: bool = False,
     now_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute one claimed sf3_evaluations job: blinded paired trials, sf3_trials, release gate, and optional approval staging."""
@@ -240,16 +254,35 @@ def run_single_evaluation(
     if eff_reviewer == author_id:
         eff_reviewer = f"independent-{eff_reviewer}"
 
-    cand_pkg, cand_text = _locate_candidate_package(cfg, skill=skill, run_id=run_id, candidate_sha=cand_sha)
+    cand_pkg, cand_text, cand_err = _locate_candidate_package(cfg, skill=skill, run_id=run_id, candidate_sha=cand_sha)
+    if cand_err is not None or cand_text is None:
+        store.finalize_evaluation(
+            evaluation_id=eval_id,
+            status="fail",
+            hard_checks={"digest_match": False, "candidate_present": False},
+            n_pairs=0,
+            baseline=None,
+            candidate=None,
+            gain_low=None,
+            critical=0,
+            finished_ms=ts_ms,
+        )
+        return {
+            "evaluation_id": eval_id,
+            "skill": skill,
+            "run_id": run_id,
+            "status": "fail",
+            "passed": False,
+            "gate_passed": False,
+            "reason": cand_err or "candidate_missing",
+        }
     base_pkg, base_text = _locate_baseline_skill(db, skill)
-    if cand_text is None:
-        cand_text = base_text
 
-    # Run isolated sandbox behavioral verification on candidate package if materialized
+    # Routine evaluation is static-only by default (never execute untrusted package scripts without explicit opt-in)
     sandbox_pass_rate = 1.0
     sandbox_passed = True
     sandbox_artifact_sha = hashlib.sha256(f"{eval_id}|{cand_sha}".encode("utf-8")).hexdigest()
-    if cand_pkg is not None and cand_pkg.is_dir():
+    if allow_execution and cand_pkg is not None and cand_pkg.is_dir():
         sb = run_sandbox_suite(cand_pkg)
         if sb.ran:
             sandbox_passed = sb.passed

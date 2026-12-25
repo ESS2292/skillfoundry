@@ -66,12 +66,13 @@ def service_plan_v3(
     *,
     force_enable: bool = False,
     use_judge: bool = True,
+    allowed_restricted: bool = False,
 ) -> Dict[str, Any]:
     def _run() -> Dict[str, Any]:
         if not force_enable:
             _require_v3_enabled(cfg, "planner")
         store = V3Store(cfg.db_file)
-        return execute_plan_v3(db, store, client, cfg, params, use_judge=use_judge)
+        return execute_plan_v3(db, store, client, cfg, params, use_judge=use_judge, allowed_restricted=allowed_restricted)
 
     return _validate_in_out("foundry_plan_v3", params, _run)
 

@@ -365,13 +365,13 @@ def resolve_task(
                 staging_dir=cr.staging_dir,
                 run_id=cr.run_id,
             )
-        if cr.status == "STAGED":
+        if cr.status in ("STAGED", "PENDING_REVIEW"):
             return ResolutionResult(
                 status="PENDING_REVIEW",
                 job_id=job_id,
                 intent=intent,
                 skill_ids=[cr.skill_name],
-                reason=f"Created and validated `{cr.skill_name}` in staging (awaiting approval).",
+                reason=f"Created and validated `{cr.skill_name}` in staging (awaiting human approval).",
                 coverage=1.0,
                 confidence=cr.candidate_score,
                 evidence={"creation": cr.to_dict(), "discovery_note": discovery_note},

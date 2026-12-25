@@ -213,6 +213,6 @@ def test_resolve_discovered_and_blocked_and_created_offline_paths(
         },
         use_judge=False,
     )
-    assert res_crt.status == "CREATED"
+    assert res_crt.status == "PENDING_REVIEW"
     assert len(res_crt.skill_ids) == 1
-    assert (tmp_foundry.vault_path / res_crt.skill_ids[0] / "SKILL.md").exists()
+    assert not (tmp_foundry.vault_path / res_crt.skill_ids[0] / "SKILL.md").exists()

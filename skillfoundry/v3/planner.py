@@ -525,6 +525,7 @@ def _retrieve_and_rank_for_query(
     model_profile: str,
     token_budget: int,
     no_truncation: bool = False,
+    allowed_restricted: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[List[float]]]:
     """Run hybrid dense + FTS5 retrieval for one subtask and score every candidate with U02 expected-success math."""
     query_vec: Optional[List[float]] = None
@@ -564,11 +565,13 @@ def _retrieve_and_rank_for_query(
         crec = catalog_by_name[sname]
         manifest = crec["manifest"]
 
-        # Hard tool & profile eligibility checks
-        req_tools = {str(t).lower() for t in (manifest.get("required_tools") or [])}
+        # Hard tool & profile eligibility checks (union manifest + cached SKILL.md frontmatter)
+        from skillfoundry.composition import _skill_required_tools
+
+        req_tools = {str(t).lower() for t in (manifest.get("required_tools") or [])} | _skill_required_tools(srow)
         if req_tools & denied_tools:
             continue
-        if allowed_tools and not (req_tools <= allowed_tools):
+        if (allowed_restricted or allowed_tools) and not (req_tools <= allowed_tools):
             continue
         profiles = [str(p).lower() for p in (manifest.get("profiles") or [])]
         if not profiles or "*" in profiles or "default" in profiles or model_profile.lower() in profiles:
@@ -707,6 +710,7 @@ def execute_plan_v3(
     params: Dict[str, Any],
     *,
     use_judge: bool = True,
+    allowed_restricted: bool = False,
     now_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute foundry_plan_v3 (U01 -> U03 -> U02 -> U04 -> U17 cache & adaptive judge) and record sf3_decisions."""
@@ -1002,6 +1006,7 @@ def execute_plan_v3(
                 model_profile=profile_id,
                 token_budget=token_budget,
                 no_truncation=no_truncation,
+                allowed_restricted=allowed_restricted,
             )
             for c in sub_ranked[:2]:
                 if c["skill"] not in overall_top3:
@@ -1297,6 +1302,7 @@ def execute_plan_v3(
         model_profile=profile_id,
         token_budget=token_budget,
         no_truncation=no_truncation,
+        allowed_restricted=allowed_restricted,
     )
     top3 = [c["skill"] for c in ranked[:3]]
 

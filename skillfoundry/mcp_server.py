@@ -1405,6 +1405,26 @@ async def foundry_plan(params: PlanInput) -> str:
             mode = "resolve"
 
     nested = dict(params.constraints or {})
+    allowed_constraint_keys = {
+        "offline",
+        "allow_discover",
+        "allow_acquire",
+        "allow_create",
+        "promote",
+        "allow_review_override",
+        "token_budget",
+        "max_skills",
+        "min_local_confidence",
+        "allowed_tools",
+        "denied_tools",
+        "requirements",
+    }
+    unknown_keys = sorted(str(k) for k in nested.keys() if k not in allowed_constraint_keys)
+    if unknown_keys:
+        return json.dumps(
+            {"error": f"Unknown constraints field(s): {', '.join(unknown_keys)}."},
+            indent=2,
+        )
     merged_constraints = dict(nested)
     # Strictest policy always wins across top-level and nested constraints
     merged_constraints["offline"] = bool(params.offline or nested.get("offline", False))
@@ -1444,9 +1464,6 @@ async def foundry_plan(params: PlanInput) -> str:
 
     if mode == "pinned":
         eff_allowed = list(merged_constraints.get("allowed_tools", []))
-        if merged_constraints.get("allowed_tools_restricted") and not eff_allowed:
-            # Disjoint allowlists must exclude every tool-dependent candidate while still permitting tool-free skills
-            eff_allowed = ["__none__"]
         payload = {
             "request_id": params.request_id,
             "workspace": params.workspace,
@@ -1462,7 +1479,16 @@ async def foundry_plan(params: PlanInput) -> str:
             "token_budget": merged_constraints["token_budget"],
             "max_skills": merged_constraints["max_skills"],
         }
-        data = await asyncio.to_thread(service_plan_v3, db, client, cfg, payload, force_enable=True, use_judge=params.use_judge)
+        data = await asyncio.to_thread(
+            service_plan_v3,
+            db,
+            client,
+            cfg,
+            payload,
+            force_enable=True,
+            use_judge=params.use_judge,
+            allowed_restricted=bool(merged_constraints.get("allowed_tools_restricted", False)),
+        )
     elif mode == "compose":
         data = await asyncio.to_thread(
             service_compose,

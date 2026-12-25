@@ -236,6 +236,39 @@ def test_upgrade1_eval_queue_worker_runs_paired_trials_and_stages_approvals(tmp_
     head = store.get_head("pytest-fixer")
     assert head is not None
 
+    # Stage a real candidate package so candidate_sha matches actual staged content
+    cand_pkg = cfg.staging_path / "run-pass-1" / "packages" / "pytest-fixer"
+    cand_pkg.mkdir(parents=True, exist_ok=True)
+    cand_md = (
+        "---\nname: pytest-fixer\ndescription: Fix flaky pytest unit tests reliably. Do NOT use for JS.\n---\n"
+        "# Pytest Fixer\n\n## When to Use\nDo NOT use for JS.\n\n## Steps\n1. Run pytest -q.\n2. Verify green.\n"
+    )
+    (cand_pkg / "SKILL.md").write_text(cand_md, encoding="utf-8")
+    from skillfoundry.v3.identity import compute_dir_digests
+    cand_sha_real, _, _ = compute_dir_digests(cand_pkg)
+    (cfg.staging_path / "run-pass-1" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "skillfoundry-staging",
+                "schema_version": 2,
+                "kind": "evolve",
+                "run_id": "run-pass-1",
+                "created_at": 1.0,
+                "skills": [
+                    {
+                        "skill_name": "pytest-fixer",
+                        "package_dir": "packages/pytest-fixer",
+                        "proposed_file": "packages/pytest-fixer/SKILL.md",
+                        "live_skill_path": str(cfg.vault_path / "pytest-fixer" / "SKILL.md"),
+                        "sha256": cand_sha_real,
+                        "package_sha256": cand_sha_real,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     # Enqueue two evaluations: one with 30 curated cases (passes) and one with 5 cases (unproven)
     ev_pass = service_evaluate_v3(
         db,
@@ -247,7 +280,7 @@ def test_upgrade1_eval_queue_worker_runs_paired_trials_and_stages_approvals(tmp_
             "model": "local",
             "run_id": "run-pass-1",
             "skill": "pytest-fixer",
-            "candidate_sha": "c" * 64,
+            "candidate_sha": cand_sha_real,
             "baseline_sha": head["package_sha"],
             "suite_sha": "d" * 64,
             "profile": "antigravity.local",
@@ -301,9 +334,9 @@ def test_upgrade1_eval_queue_worker_runs_paired_trials_and_stages_approvals(tmp_
             "workspace": "ws-eval",
             "harness": "antigravity",
             "model": "local",
-            "run_id": "run-small-1",
+            "run_id": "run-pass-1",
             "skill": "pytest-fixer",
-            "candidate_sha": "e" * 64,
+            "candidate_sha": cand_sha_real,
             "baseline_sha": head["package_sha"],
             "suite_sha": "f" * 64,
             "profile": "antigravity.local",
@@ -784,6 +817,39 @@ def test_upgrade1_eval_worker_blocks_self_approval_and_upgrade2_used_and_failed_
     head = store.get_head("deploy-helper")
     assert head is not None
 
+    # Stage a real candidate package so candidate_sha matches actual staged content
+    cand_pkg2 = cfg.staging_path / "run-no-self" / "packages" / "deploy-helper"
+    cand_pkg2.mkdir(parents=True, exist_ok=True)
+    cand_md2 = (
+        "---\nname: deploy-helper\ndescription: Deploy Docker containers with healthchecks. Do NOT use for K8s.\n---\n"
+        "# Deploy Helper\n\n## When to Use\nDo NOT use for K8s.\n\n## Steps\n1. Build image.\n2. Verify healthcheck.\n"
+    )
+    (cand_pkg2 / "SKILL.md").write_text(cand_md2, encoding="utf-8")
+    from skillfoundry.v3.identity import compute_dir_digests
+    cand_sha_real2, _, _ = compute_dir_digests(cand_pkg2)
+    (cfg.staging_path / "run-no-self" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "skillfoundry-staging",
+                "schema_version": 2,
+                "kind": "evolve",
+                "run_id": "run-no-self",
+                "created_at": 1.0,
+                "skills": [
+                    {
+                        "skill_name": "deploy-helper",
+                        "package_dir": "packages/deploy-helper",
+                        "proposed_file": "packages/deploy-helper/SKILL.md",
+                        "live_skill_path": str(cfg.vault_path / "deploy-helper" / "SKILL.md"),
+                        "sha256": cand_sha_real2,
+                        "package_sha256": cand_sha_real2,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     # 1. Self/optimizer reviewer cannot issue sf3_approvals even when evaluation passes!
     ev = service_evaluate_v3(
         db,
@@ -795,7 +861,7 @@ def test_upgrade1_eval_worker_blocks_self_approval_and_upgrade2_used_and_failed_
             "model": "local",
             "run_id": "run-no-self",
             "skill": "deploy-helper",
-            "candidate_sha": "1" * 64,
+            "candidate_sha": cand_sha_real2,
             "baseline_sha": head["package_sha"],
             "suite_sha": "2" * 64,
             "profile": "antigravity.local",
@@ -860,7 +926,7 @@ def test_upgrade1_eval_worker_blocks_self_approval_and_upgrade2_used_and_failed_
     assert len(diag_evts) == 1
     assert diag_evts[0]["payload"]["cause"] == "instructions"
     assert diag_evts[0]["payload"]["next"] == "revise_skill"
-    assert list_staged_runs(cfg) == []  # Did not inappropriately trigger-patch an instruction defect!
+    assert not any(r["run_id"] != "run-no-self" for r in list_staged_runs(cfg))  # Did not inappropriately trigger-patch an instruction defect!
 
 
 def test_upgrade4_file_read_enforces_token_budget_and_upgrade5_infers_alternatives(tmp_path: Path) -> None:
