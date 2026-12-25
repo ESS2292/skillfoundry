@@ -491,7 +491,7 @@ def test_upgrade3_sandbox_isolates_env_enforces_timeout_and_validates_scripts(
     assert sb.pass_rate == 1.0
     assert len(sb.artifact_sha) == 64
 
-    val = validate_skill_package(db, cfg, pkg, client=fake)
+    val = validate_skill_package(db, cfg, pkg, client=fake, allow_execution=True)
     assert val.passed is True
     assert any(str(tc.get("id", "")).startswith("sandbox:") for tc in val.test_cases)
 
@@ -520,7 +520,7 @@ def test_upgrade3_sandbox_isolates_env_enforces_timeout_and_validates_scripts(
     assert by_id["hang-case"].timed_out is True
     assert by_id["bad-bin"].passed is False
 
-    val_bad = validate_skill_package(db, cfg, pkg_bad, client=fake)
+    val_bad = validate_skill_package(db, cfg, pkg_bad, client=fake, allow_execution=True)
     assert val_bad.passed is False
     assert any("Isolated sandbox trial failed" in i for i in val_bad.issues)
 
