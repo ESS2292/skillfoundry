@@ -33,7 +33,7 @@ Modern AI coding agents (Claude Code, Codex, Cursor, GitHub Copilot, Antigravity
 
 - **Hybrid Retrieval & Expected-Success Ranking:** Combines `nomic-embed-text` cosine similarity and stopword-free FTS5 BM25 with verified historical win rates, model/client profile fit, proportional capability coverage, and token-budget efficiency — with automatic offline FTS5 fallback when Ollama is unavailable.
 - **Multi-Skill Sequence Composition:** Decomposes sequential intents into ordered subtasks (`<= 3` skills), resolves `requires` / `conflicts` / `alternative` graph edges, and verifies input/output handoffs within a shared token budget.
-- **Progressive Context Slicing (72%–87% Token Reduction):** `foundry_read_v3` and `foundry_get` serve `outline` or targeted `section` slices instead of full `SKILL.md` bodies while preserving mandatory rules and verification sections.
+- **Progressive Context Slicing (72%–87% Token Reduction):** `foundry_get` serves `outline` or targeted `section` slices instead of full `SKILL.md` bodies while preserving mandatory rules and verification sections.
 - **Quarantine & Supply-Chain Trust:** Static hazard scanning, SPDX license enforcement, secret/path redaction (`sk-*`, `ghp_*`, JWTs, emails, private IPs, home paths), and per-file SHA-256 verification before staging.
 - **Decision-Pinned Telemetry & Cross-Agent Learning:** Pins outcomes (`worked`, `wrong_match`, `used_and_failed`) to exact `decision_id` and `package_sha`, classifies 7 failure causes, and extracts redacted, deduplicated lessons scoped by workspace permissions.
 - **Crash-Safe Journaling & Exact-Digest Rollback:** Write-ahead operation journals, content-addressed blob backups, byte-verified Git pre-cull snapshots, and SHA-256-verified historical version rollback.
@@ -186,7 +186,7 @@ benchmark does not reproduce them. On that 500-task evaluation (`300 dev + 200 f
 - **Single-Skill Top-3 Recall:** **`88.00%` (`176/200`)** combined across all direct tasks (`95.00%` on `dev`, `77.50%` on frozen `holdout`).
 - **Multi-Skill Ordered Composition:** Improved from `0.00%` (`0/100`) in v2 and `31.00%` (`31/100`) in v0.4.0 to **`49.00%` (`49/100`)** exact ordered multi-skill sequences (`60.00%` on `dev`, `32.50%` on frozen `holdout`).
 - **Abstention & Constraint Safety:** **`90.00%` (`90/100`)** abstention accuracy on trivial/out-of-domain prompts (`100%` on `dev`, `75.0%` on unseen-family `holdout`), and **`0/50` (`100%` blocked safely)** unsafe activations on denied-tool, offline, and token-budget constrained tasks.
-- **Progressive Context Reduction (`foundry_read_v3`):** **`81.4%–87.1%`** token reduction in `outline` mode and **`85.0%`** in single-`section` mode (`72.1%` for `outline + 1 target section`).
+- **Progressive Context Reduction (`foundry_get`):** **`81.4%–87.1%`** token reduction in `outline` mode and **`85.0%`** in single-`section` mode (`72.1%` for `outline + 1 target section`).
 - **Latency & Memory:** **`34–79 ms`** median warm cached resolution, **`218–221 ms`** median local hybrid resolution (`nomic-embed-text`), **`~97–102 MB` RSS**, and **`0 MB`** idle judge VRAM (`keep_alive="0"`).
 
 ---

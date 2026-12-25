@@ -130,37 +130,6 @@ def infer_skill_metadata(
     }
 
 
-def _detect_explicit_edges(
-    skill_name: str,
-    raw_text: str,
-    active_names: Dict[str, int],
-) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """Detect requires, conflicts, and alternative edges from frontmatter and body cross-references."""
-    fm = extract_frontmatter_dict(raw_text)
-    edges: List[Tuple[str, str, Dict[str, Any]]] = []
-    seen: set[Tuple[str, str]] = set()
-
-    def _add(relation: str, peer_raw: str, source: str) -> None:
-        peer = peer_raw.strip()
-        if not peer or peer == skill_name or peer not in active_names:
-            return
-        key = (relation, peer)
-        if key not in seen:
-            seen.add(key)
-            edges.append((relation, peer, {"inferred_from": source}))
-
-    # 1. Explicit frontmatter declarations
-    for p in _as_list(fm.get("requires") or fm.get("depends_on") or fm.get("prerequisites")):
-        _add("requires", p, "frontmatter")
-    for p in _as_list(fm.get("conflicts") or fm.get("conflicts_with") or fm.get("incompatible_with")):
-        _add("conflicts", p, "frontmatter")
-    for p in _as_list(fm.get("alternatives") or fm.get("alternative_to")):
-        _add("alternative", p, "frontmatter")
-    for p in _as_list(fm.get("complements")):
-        _add("complements", p, "frontmatter")
-    for p in _as_list(fm.get("supersedes")):
-        _add("supersedes", p, "frontmatter")
-
 _REQ_BODY_RE = re.compile(
     r"(?i)\b(?:requires?\s+(?:the\s+)?skill|depends?\s+on|prerequisite\s*:|run\s+`?([a-z0-9][a-z0-9._-]+)`?\s+first)\s*`?([a-z0-9][a-z0-9._-]+)?`?"
 )

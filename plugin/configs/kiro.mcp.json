@@ -12,7 +12,6 @@
       "autoApprove": [
         "foundry_find",
         "foundry_get",
-        "foundry_brainstorm",
         "foundry_report",
         "foundry_stats"
       ]
