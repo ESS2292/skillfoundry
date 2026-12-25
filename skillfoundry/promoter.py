@@ -251,11 +251,12 @@ def _v3_complete_op_with_revision(
             package_sha=pkg_sha,
             oid=oid or "local",
         )
-    except Exception:
+    except Exception as exc:
+        print(f"[skillfoundry] warning: v3 receipt sync failed for op={op_id}: {exc}", file=sys.stderr)
         try:
             mgr.advance(op_id, "needs_review", failure_code="V3_RECEIPT_SYNC_ERROR")
-        except Exception:
-            pass
+        except Exception as adv_exc:
+            print(f"[skillfoundry] warning: failed advancing op={op_id} to needs_review: {adv_exc}", file=sys.stderr)
         return None
 
 
@@ -282,7 +283,9 @@ def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[s
     for jpath in sorted(op_dir.glob("*.json")):
         try:
             rec = json.loads(jpath.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            print(f"[skillfoundry] warning: unreadable operation journal {jpath.name}: {exc}", file=sys.stderr)
+            recovered.append({"op_id": jpath.stem, "skill": "", "outcome": "corrupt_journal", "source": str(jpath)})
             continue
         state = rec.get("state")
         if state in ("complete", "compensated", "needs_review"):
@@ -478,7 +481,8 @@ def list_staged_runs(cfg: FoundryConfig) -> List[Dict[str, Any]]:
             continue
         try:
             manifest = json.loads(mpath.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            print(f"[skillfoundry] warning: corrupt staging manifest {mpath}: {exc}", file=sys.stderr)
             continue
         if manifest.get("schema") != "skillfoundry-staging":
             continue
@@ -487,15 +491,15 @@ def list_staged_runs(cfg: FoundryConfig) -> List[Dict[str, Any]]:
         if adopted_path.exists():
             try:
                 adopted_set = {r["skill_name"] for r in json.loads(adopted_path.read_text(encoding="utf-8"))}
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[skillfoundry] warning: corrupt adopted receipt {adopted_path}: {exc}", file=sys.stderr)
         rejected_path = d / "rejected.json"
         rejected_set = set()
         if rejected_path.exists():
             try:
                 rejected_set = {r["skill_name"] for r in json.loads(rejected_path.read_text(encoding="utf-8"))}
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[skillfoundry] warning: corrupt rejected receipt {rejected_path}: {exc}", file=sys.stderr)
         pending = [
             r
             for r in (manifest.get("skills") or [])

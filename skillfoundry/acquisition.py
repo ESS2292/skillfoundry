@@ -490,6 +490,7 @@ def inspect_candidate(
     # Strict v3 supply-chain trust verification in quarantine before staging
     raw_rev = str(cand.get("revision") or "").strip()
     trust_rev = raw_rev if is_immutable_revision(raw_rev) else f"sha256:{pkg_sha}"
+    has_source_identity = bool(str(cand.get("source_url") or cand.get("repo") or raw_rev).strip())
     trust_res = verify_package_trust(
         skill=skill_name,
         revision=trust_rev,
@@ -500,9 +501,9 @@ def inspect_candidate(
         allowed_licenses=cfg.acquisition_allowed_licenses,
         blocked_licenses=cfg.acquisition_blocked_licenses,
         quarantined=True,
-        provenance_verified=True,
+        provenance_verified=has_source_identity,
         dependencies_passed=True,
-        sandbox_passed=True,
+        sandbox_passed=not has_scripts,
         cfg=cfg,
     )
     if not trust_res.eligible_for_review and trust_res.reason in ("security", "digest", "quarantine"):
