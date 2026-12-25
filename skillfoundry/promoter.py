@@ -1180,6 +1180,7 @@ def purge_garbage_skills(
     dry_run: bool = True,
     force_protected: bool = False,
     ollama_client: Optional[Any] = None,
+    approval_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Permanently delete garbage skill folders ONLY after protected-skill checks & verified git checkpoint."""
     outcomes = db.get_current_version_outcomes()
@@ -1245,6 +1246,16 @@ def purge_garbage_skills(
     pre_commit = rev.stdout.strip()
     if not pre_commit:
         raise RuntimeError("Cannot cull skills: failed to verify pre-cull git checkpoint commit.")
+
+    deletion_set_sha = hashlib.sha256(
+        ",".join(sorted(str(t["skill"]) for t in targets)).encode("utf-8")
+    ).hexdigest()
+    verify_human_approval_token(
+        op="purge",
+        skill_name="batch" if len(targets) != 1 else str(targets[0]["skill"]),
+        target_sha=deletion_set_sha,
+        approval_token=approval_token,
+    )
 
     # Verify every target's exact SKILL.md bytes are recoverable from pre_commit (or backups_path if outside vault)
     vault_res = vault.resolve()
@@ -1396,10 +1407,18 @@ def rollback_skill(
     target_version: Optional[int] = None,
     confirm: bool = False,
     ollama_client: Optional[Any] = None,
+    approval_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Restore a skill to an exact digest-verified prior version via blob/backup/Vault git history, then reindex."""
     if not confirm:
         raise PermissionError("Rollback requires explicit permission (confirm=True).")
+
+    verify_human_approval_token(
+        op="rollback",
+        skill_name=validate_safe_skill_name(skill_name),
+        target_sha=str(target_version if target_version is not None else "latest"),
+        approval_token=approval_token,
+    )
 
     recover_pending_operations(db, cfg)
     safe_name = validate_safe_skill_name(skill_name)

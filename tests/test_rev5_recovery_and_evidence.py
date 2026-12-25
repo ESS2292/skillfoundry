@@ -170,3 +170,51 @@ def test_human_approval_token_gate_blocks_missing_and_mismatched_tokens(
     )
     assert res["adopted"] is True
     assert (vault / "hmac-gated-skill" / "SKILL.md").exists()
+
+
+def test_human_approval_token_gate_covers_rollback_and_purge(
+    tmp_foundry: FoundryConfig,
+    monkeypatch,
+) -> None:
+    """When SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=1, rollback_skill and purge_garbage_skills also require exact HMAC tokens."""
+    import hashlib
+    import hmac
+    import pytest
+    from skillfoundry.indexer import reindex_all
+    from skillfoundry.promoter import purge_garbage_skills, rollback_skill
+    from tests.conftest import FakeOllamaClient, write_skill
+
+    db = FoundryDB(tmp_foundry.db_file)
+    vault = tmp_foundry.vault_path
+    vault.mkdir(parents=True, exist_ok=True)
+    ensure_vault_git_repo(vault)
+    write_skill(vault, "demo-rb", "---\nname: demo-rb\ndescription: Demo skill for rollback gate.\n---\n# Demo\n")
+    tmp_foundry.skill_roots = [str(vault)]
+    fake = FakeOllamaClient()
+    reindex_all(db, fake, tmp_foundry, force=True)
+
+    secret = "test-owner-secret-rb-purge"
+    monkeypatch.setenv("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "1")
+    monkeypatch.setenv("SKILLFOUNDRY_APPROVAL_SECRET", secret)
+
+    with pytest.raises(PermissionError, match="missing out-of-band"):
+        rollback_skill(db, tmp_foundry, skill_name="demo-rb", target_version=1, confirm=True, ollama_client=fake)
+
+    with pytest.raises(PermissionError, match="missing out-of-band"):
+        purge_garbage_skills(db, tmp_foundry, skill_names=["demo-rb"], dry_run=False, force_protected=True, ollama_client=fake)
+    assert (vault / "demo-rb" / "SKILL.md").exists()
+
+    del_sha = hashlib.sha256(b"demo-rb").hexdigest()
+    good_purge_tok = hmac.new(
+        secret.encode("utf-8"), f"purge:demo-rb:{del_sha}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    res = purge_garbage_skills(
+        db,
+        tmp_foundry,
+        skill_names=["demo-rb"],
+        dry_run=False,
+        force_protected=True,
+        ollama_client=fake,
+        approval_token=good_purge_tok,
+    )
+    assert "demo-rb" in (res.get("deleted") or res.get("purged") or [d["skill"] for d in res.get("results", [])]) or not (vault / "demo-rb").exists()
