@@ -174,17 +174,33 @@ def verify_package_trust(
             issues=["Package dependency check failed."],
         )
 
-    if not sandbox_passed or issues:
+    if issues:
+        combined = list(issues)
+        if not sandbox_passed:
+            combined.append("Isolated sandbox trial failed.")
         return TrustVerificationResult(
             skill=skill,
             eligible_for_review=False,
             active=False,
-            reason="sandbox" if not sandbox_passed else "security",
+            reason="security",
             package_sha=expected_sha,
             observed_sha=actual_sha,
             revision=revision,
             license=license_name,
-            issues=issues or ["Isolated sandbox trial failed."],
+            issues=combined,
+        )
+
+    if not sandbox_passed:
+        return TrustVerificationResult(
+            skill=skill,
+            eligible_for_review=False,
+            active=False,
+            reason="sandbox",
+            package_sha=expected_sha,
+            observed_sha=actual_sha,
+            revision=revision,
+            license=license_name,
+            issues=["Isolated sandbox trial failed."],
         )
 
     return TrustVerificationResult(

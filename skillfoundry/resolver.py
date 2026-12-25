@@ -60,6 +60,8 @@ def _analyze_intent(intent: str, constraints: Dict[str, Any]) -> Dict[str, Any]:
         "allow_review_override": bool(constraints.get("allow_review_override", False)),
         "token_budget": int(constraints.get("token_budget", 8000)),
         "min_local_confidence": float(constraints.get("min_local_confidence", 0.58)),
+        "allowed_tools": [str(t) for t in (constraints.get("allowed_tools") or []) if t],
+        "denied_tools": [str(t) for t in (constraints.get("denied_tools") or []) if t],
     }
 
 

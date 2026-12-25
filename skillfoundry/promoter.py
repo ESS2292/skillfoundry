@@ -336,10 +336,18 @@ def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[s
 def _append_receipt_once(adopted_path: Path, receipt: Dict[str, Any], dedupe_sha_key: str) -> None:
     receipts: List[Dict[str, Any]] = []
     if adopted_path.exists():
+        raw_text = adopted_path.read_text(encoding="utf-8")
         try:
-            receipts = json.loads(adopted_path.read_text(encoding="utf-8"))
-        except Exception:
-            receipts = []
+            parsed = json.loads(raw_text)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Refusing to overwrite corrupt receipt file {adopted_path}: invalid JSON ({exc})"
+            ) from exc
+        if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
+            raise RuntimeError(
+                f"Refusing to overwrite invalid receipt file {adopted_path}: expected a JSON list of objects."
+            )
+        receipts = parsed
     sname = receipt.get("skill_name")
     sha_val = receipt.get(dedupe_sha_key)
     if not any(r.get("skill_name") == sname and r.get(dedupe_sha_key) == sha_val for r in receipts):

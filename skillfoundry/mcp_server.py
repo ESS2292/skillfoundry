@@ -1428,15 +1428,27 @@ async def foundry_plan(params: PlanInput) -> str:
             token_budget=params.token_budget,
         )
     else:
-        merged_constraints = dict(params.constraints or {})
-        merged_constraints.setdefault("offline", params.offline)
-        merged_constraints.setdefault("allow_discover", params.allow_discover)
-        merged_constraints.setdefault("allow_create", params.allow_create)
-        merged_constraints.setdefault("token_budget", params.token_budget)
-        if params.allowed_tools:
-            merged_constraints.setdefault("allowed_tools", list(params.allowed_tools))
-        if params.denied_tools:
-            merged_constraints.setdefault("denied_tools", list(params.denied_tools))
+        nested = dict(params.constraints or {})
+        merged_constraints = dict(nested)
+        # Strictest policy always wins across top-level and nested constraints
+        merged_constraints["offline"] = bool(params.offline or nested.get("offline", False))
+        merged_constraints["allow_discover"] = bool(params.allow_discover and nested.get("allow_discover", True))
+        merged_constraints["allow_create"] = bool(params.allow_create and nested.get("allow_create", True))
+        nested_budget = nested.get("token_budget")
+        merged_constraints["token_budget"] = (
+            min(int(params.token_budget), int(nested_budget))
+            if nested_budget is not None
+            else int(params.token_budget)
+        )
+        denied = sorted({str(t) for t in list(nested.get("denied_tools") or []) + list(params.denied_tools or []) if t})
+        if denied:
+            merged_constraints["denied_tools"] = denied
+        top_allowed = [str(t) for t in (params.allowed_tools or []) if t]
+        nested_allowed = [str(t) for t in (nested.get("allowed_tools") or []) if t]
+        if top_allowed and nested_allowed:
+            merged_constraints["allowed_tools"] = sorted(set(top_allowed) & set(nested_allowed))
+        elif top_allowed or nested_allowed:
+            merged_constraints["allowed_tools"] = sorted(set(top_allowed or nested_allowed))
         data = await asyncio.to_thread(
             service_resolve,
             db,
