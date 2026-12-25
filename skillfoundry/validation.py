@@ -59,6 +59,8 @@ class ValidationReport:
     warnings: List[str] = field(default_factory=list)
     test_cases: List[Dict[str, Any]] = field(default_factory=list)
     evidence_id: int = 0
+    scripts_unrun: bool = False
+    review_pending: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -340,6 +342,8 @@ def validate_skill_package(
     candidate_score = det_cand
     behavioral_ok = True
     sandbox_ok = True
+    scripts_unrun = False
+    review_pending = False
 
     # Routine validation is strictly static and offline: never execute untrusted package scripts by default.
     sandbox_res = None
@@ -349,6 +353,8 @@ def validate_skill_package(
         )
         if has_tests_or_scripts:
             if not allow_execution:
+                scripts_unrun = True
+                review_pending = True
                 warnings.append(
                     "Static validation only: package scripts/tests were not executed (unrun; pending human review)."
                 )
@@ -432,6 +438,8 @@ def validate_skill_package(
             "nearest_existing_skill": nearest_name,
             "nearest_existing_cosine": round(nearest_cos, 4),
             "test_cases": test_cases,
+            "scripts_unrun": scripts_unrun,
+            "review_pending": review_pending,
         },
     )
 
@@ -453,4 +461,6 @@ def validate_skill_package(
         warnings=warnings,
         test_cases=test_cases,
         evidence_id=ev_id,
+        scripts_unrun=scripts_unrun,
+        review_pending=review_pending,
     )

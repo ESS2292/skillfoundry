@@ -1,0 +1,99 @@
+"""Revision 5 recovery and evidence semantics regressions."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from skillfoundry.config import FoundryConfig
+from skillfoundry.db import FoundryDB
+from skillfoundry.promoter import _git_head_oid, _restore_checkpoint_scoped, ensure_vault_git_repo
+from skillfoundry.validation import validate_skill_package
+
+
+def test_operation_scoped_recovery_preserves_unrelated_edits(tmp_path: Path) -> None:
+    """_restore_checkpoint_scoped must restore only the target skill without wiping unrelated staged, unstaged, or untracked edits."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    ensure_vault_git_repo(vault)
+
+    target = vault / "target-skill" / "SKILL.md"
+    target.parent.mkdir()
+    target.write_text("# Target v1\n", encoding="utf-8")
+    other = vault / "other-skill" / "SKILL.md"
+    other.parent.mkdir()
+    other.write_text("# Other v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(vault), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(vault), check=True, capture_output=True)
+    checkpoint_oid = _git_head_oid(vault)
+
+    # Simulate unrelated user work: unstaged edit, staged file, and untracked file
+    other.write_text("# Other user edit (unstaged)\n", encoding="utf-8")
+    staged_file = vault / "staged-note.txt"
+    staged_file.write_text("keep staged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "staged-note.txt"], cwd=str(vault), check=True, capture_output=True)
+    untracked = vault / "untracked-note.txt"
+    untracked.write_text("keep untracked\n", encoding="utf-8")
+
+    # Simulate target skill commit that must be rolled back
+    target.write_text("# Target v2 (bad)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "target-skill"], cwd=str(vault), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "bad target"], cwd=str(vault), check=True, capture_output=True)
+    assert _git_head_oid(vault) != checkpoint_oid
+
+    _restore_checkpoint_scoped(vault, "target-skill", checkpoint_oid)
+
+    assert _git_head_oid(vault) == checkpoint_oid
+    assert target.read_text(encoding="utf-8") == "# Target v1\n"
+    assert other.read_text(encoding="utf-8") == "# Other user edit (unstaged)\n"
+    assert staged_file.read_text(encoding="utf-8") == "keep staged\n"
+    assert untracked.read_text(encoding="utf-8") == "keep untracked\n"
+
+
+def test_validation_sets_scripts_unrun_and_review_pending_flags(
+    tmp_foundry: FoundryConfig,
+    tmp_path: Path,
+) -> None:
+    """Static validation with bundled scripts must explicitly mark scripts_unrun=True and review_pending=True."""
+    db = FoundryDB(tmp_foundry.db_file)
+    pkg = tmp_path / "pkg_scripted"
+    (pkg / "scripts").mkdir(parents=True)
+    (pkg / "SKILL.md").write_text(
+        "---\n"
+        "name: scripted-evidence-demo\n"
+        "description: Format structured notes and verify markdown output safely.\n"
+        "---\n"
+        "# Scripted Demo\n\n"
+        "## When to use\n"
+        "Use when formatting notes. Do not use for arbitrary shell execution.\n\n"
+        "## Steps\n"
+        "1. Parse headings and lists.\n"
+        "2. Normalize spacing.\n"
+        "3. Verify output.\n",
+        encoding="utf-8",
+    )
+    (pkg / "scripts" / "helper.py").write_text("print('hi')\n", encoding="utf-8")
+
+    rep = validate_skill_package(db, tmp_foundry, pkg, target_type="package", run_behavioral=False)
+    assert rep.scripts_unrun is True
+    assert rep.review_pending is True
+
+    # Contrast: script-free package has scripts_unrun=False and review_pending=False
+    pkg_plain = tmp_path / "pkg_plain"
+    pkg_plain.mkdir(parents=True)
+    (pkg_plain / "SKILL.md").write_text(
+        "---\n"
+        "name: plain-evidence-demo\n"
+        "description: Format structured notes and verify markdown output safely.\n"
+        "---\n"
+        "# Plain Demo\n\n"
+        "## When to use\n"
+        "Use when formatting notes. Do not use for arbitrary shell execution.\n\n"
+        "## Steps\n"
+        "1. Parse headings and lists.\n"
+        "2. Normalize spacing.\n"
+        "3. Verify output.\n",
+        encoding="utf-8",
+    )
+    rep_plain = validate_skill_package(db, tmp_foundry, pkg_plain, target_type="package", run_behavioral=False)
+    assert rep_plain.scripts_unrun is False
+    assert rep_plain.review_pending is False

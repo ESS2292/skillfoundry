@@ -312,12 +312,7 @@ def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[s
                     shutil.rmtree(live_p.parent, ignore_errors=True)
                 if "before_db_row" in rec and skill:
                     db.restore_skill_row_snapshot(skill, rec["before_db_row"])
-                if checkpoint_oid and _git_head_oid(cfg.vault_path) not in (None, checkpoint_oid):
-                    subprocess.run(
-                        ["git", "reset", "--hard", str(checkpoint_oid)],
-                        cwd=str(cfg.vault_path),
-                        capture_output=True,
-                    )
+                _restore_checkpoint_scoped(cfg.vault_path, skill, str(checkpoint_oid) if checkpoint_oid else None)
                 rec["state"] = "compensated"
                 rec["updated_at"] = time.time()
                 _write_journal(cfg, str(rec["op_id"]), rec)
@@ -331,6 +326,28 @@ def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[s
             rec["state"] = "needs_review"
             _write_journal(cfg, str(rec.get("op_id", jpath.stem)), rec)
     return recovered
+
+
+def _restore_checkpoint_scoped(vault: Path, skill_name: str, checkpoint_oid: Optional[str]) -> None:
+    """Operation-scoped recovery: soft-reset HEAD and restore only target skill path.
+
+    Preserves unrelated staged, unstaged, and untracked edits in the Vault.
+    """
+    if not checkpoint_oid:
+        return
+    if _git_head_oid(vault) in (None, checkpoint_oid):
+        return
+    subprocess.run(["git", "reset", "--soft", str(checkpoint_oid)], cwd=str(vault), capture_output=True)
+    safe = str(skill_name).strip()
+    if safe and "/" not in safe and "\\" not in safe and ".." not in safe:
+        chk = subprocess.run(
+            ["git", "cat-file", "-e", f"{checkpoint_oid}:{safe}"],
+            cwd=str(vault),
+            capture_output=True,
+        )
+        subprocess.run(["git", "reset", "HEAD", "--", safe], cwd=str(vault), capture_output=True)
+        if chk.returncode == 0:
+            subprocess.run(["git", "checkout", str(checkpoint_oid), "--", safe], cwd=str(vault), capture_output=True)
 
 
 def _append_receipt_once(adopted_path: Path, receipt: Dict[str, Any], dedupe_sha_key: str) -> None:
@@ -753,12 +770,7 @@ def adopt_staged_skill(
             restore_tmp.write_bytes(live_bytes)
             os.replace(restore_tmp, live_path)
             db.restore_skill_row_snapshot(skill_name, before_db_row)
-            if checkpoint_oid and _git_head_oid(cfg.vault_path) not in (None, checkpoint_oid):
-                subprocess.run(
-                    ["git", "reset", "--hard", checkpoint_oid],
-                    cwd=str(cfg.vault_path),
-                    capture_output=True,
-                )
+            _restore_checkpoint_scoped(cfg.vault_path, skill_name, checkpoint_oid)
             if v3_ctx is not None:
                 try:
                     v3_ctx[1].advance(op_id, "compensated", failure_code="ADOPT_FAILED")
@@ -988,8 +1000,7 @@ def promote_staged_package(
             if prev_backup_dir is not None and prev_backup_dir.exists():
                 shutil.copytree(prev_backup_dir, dest_dir, symlinks=False)
             db.restore_skill_row_snapshot(safe_name, before_db_row)
-            if checkpoint_oid and _git_head_oid(vault) not in (None, checkpoint_oid):
-                subprocess.run(["git", "reset", "--hard", checkpoint_oid], cwd=str(vault), capture_output=True)
+            _restore_checkpoint_scoped(vault, safe_name, checkpoint_oid)
             if v3_ctx is not None:
                 try:
                     v3_ctx[1].advance(op_id, "compensated", failure_code="IMPORT_FAILED")
@@ -1477,8 +1488,7 @@ def rollback_skill(
             restore_tmp.write_bytes(current_bytes)
             os.replace(restore_tmp, live_path)
             db.restore_skill_row_snapshot(safe_name, before_db_row)
-            if checkpoint_oid and _git_head_oid(cfg.vault_path) not in (None, checkpoint_oid):
-                subprocess.run(["git", "reset", "--hard", checkpoint_oid], cwd=str(cfg.vault_path), capture_output=True)
+            _restore_checkpoint_scoped(cfg.vault_path, safe_name, checkpoint_oid)
             if v3_ctx is not None:
                 try:
                     v3_ctx[1].advance(op_id, "compensated", failure_code="ROLLBACK_FAILED")
