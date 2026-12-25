@@ -1,11 +1,23 @@
 """Lightweight Ollama HTTP client with strict keep_alive memory control."""
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 from skillfoundry.config import FoundryConfig
+
+_FAILURE_COOLDOWN_S = 15.0
+_ENDPOINT_DOWN_UNTIL: Dict[str, float] = {}
+
+
+def reset_circuit_breaker(url: Optional[str] = None) -> None:
+    """Clear cached connection-failure cooldown state (useful after recovery or in tests)."""
+    if url is None:
+        _ENDPOINT_DOWN_UNTIL.clear()
+    else:
+        _ENDPOINT_DOWN_UNTIL.pop(_normalize_windows_loopback(url), None)
 
 
 def _normalize_windows_loopback(url: str) -> str:
@@ -50,6 +62,22 @@ class OllamaClient:
             raise RuntimeError("Ollama returned empty embeddings")
         return vecs[0]
 
+    def _check_circuit(self) -> None:
+        down_until = _ENDPOINT_DOWN_UNTIL.get(self.base_url)
+        if down_until is not None and time.monotonic() < down_until:
+            raise ConnectionError(f"Ollama endpoint {self.base_url} in cooldown after recent connection failure")
+
+    def _post_json(self, path: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        self._check_circuit()
+        try:
+            resp = self._client().post(f"{self.base_url}{path}", json=payload, timeout=timeout)
+            resp.raise_for_status()
+        except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+            _ENDPOINT_DOWN_UNTIL[self.base_url] = time.monotonic() + _FAILURE_COOLDOWN_S
+            raise
+        _ENDPOINT_DOWN_UNTIL.pop(self.base_url, None)
+        return resp.json()
+
     def embed_batch(
         self,
         texts: List[str],
@@ -64,13 +92,7 @@ class OllamaClient:
             "input": texts,
             "keep_alive": keep_alive if keep_alive is not None else self.cfg.embed_keep_alive,
         }
-        resp = self._client().post(
-            f"{self.base_url}/api/embed",
-            json=payload,
-            timeout=self.cfg.embed_timeout_s,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = self._post_json("/api/embed", payload, timeout=self.cfg.embed_timeout_s)
         embeddings = data.get("embeddings")
         if not isinstance(embeddings, list) or len(embeddings) != len(texts):
             raise RuntimeError(f"Unexpected /api/embed response shape: keys={list(data.keys())}")
@@ -101,13 +123,7 @@ class OllamaClient:
         if json_mode:
             payload["format"] = "json"
         timeout = timeout_s if timeout_s is not None else self.cfg.judge_timeout_s
-        resp = self._client().post(
-            f"{self.base_url}/api/chat",
-            json=payload,
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = self._post_json("/api/chat", payload, timeout=timeout)
         msg = data.get("message") or {}
         content = msg.get("content")
         if not isinstance(content, str):
@@ -118,6 +134,10 @@ class OllamaClient:
         try:
             with httpx.Client(timeout=2.5) as client:
                 r = client.get(f"{self.base_url}/api/tags")
-                return r.status_code == 200
+                if r.status_code == 200:
+                    _ENDPOINT_DOWN_UNTIL.pop(self.base_url, None)
+                    return True
+                return False
         except Exception:
+            _ENDPOINT_DOWN_UNTIL[self.base_url] = time.monotonic() + _FAILURE_COOLDOWN_S
             return False

@@ -342,6 +342,7 @@ def reindex_all(
     """Incrementally scan + embed changed skills + mirror pre-archive room."""
     scan = scan_skills(cfg.resolved_skill_roots, exclude_dirs=cfg.exclude_dirs)
     existing_hashes = db.get_existing_hashes()
+    missing_embeddings = db.get_missing_embedding_names()
 
     to_embed: List[ParsedSkill] = []
     unchanged = 0
@@ -350,7 +351,7 @@ def reindex_all(
     for skill in scan.canonical.values():
         lint_total += len(skill.lint_findings)
         prev = existing_hashes.get(skill.name)
-        if not force and prev is not None and prev[0] == skill.content_hash:
+        if not force and prev is not None and prev[0] == skill.content_hash and skill.name not in missing_embeddings:
             if prev[2] != str(skill.path):
                 db.update_skill_path(skill.name, str(skill.path), skill.root_index)
             unchanged += 1

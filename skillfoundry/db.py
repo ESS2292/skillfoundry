@@ -855,6 +855,12 @@ class FoundryDB:
             rows = conn.execute("SELECT name, content_hash, version, canonical_path FROM skills").fetchall()
             return {r["name"]: (r["content_hash"], int(r["version"]), str(r["canonical_path"])) for r in rows}
 
+    def get_missing_embedding_names(self) -> set[str]:
+        """Return skill names currently stored without a usable embedding vector (dim == 0 or NULL)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT name FROM skills WHERE embedding IS NULL OR dim <= 0").fetchall()
+            return {str(r["name"]) for r in rows}
+
     def update_skill_path(self, name: str, canonical_path: str, root_index: int) -> None:
         with self._connect() as conn:
             conn.execute(
