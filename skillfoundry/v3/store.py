@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from skillfoundry.db import open_sqlite
 from skillfoundry.v3.identity import canonical_sha256, sanitize_identifier
 from skillfoundry.v3.migrate import ensure_v3_migrated
 
@@ -45,19 +46,8 @@ class V3Store:
         if auto_migrate:
             ensure_v3_migrated(self.db_path)
 
-    @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=15000;")
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        return open_sqlite(self.db_path)
 
     # ── Registry (sf3_revisions, sf3_heads, sf3_edges) ────────────────────────
 

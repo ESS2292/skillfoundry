@@ -1428,6 +1428,15 @@ async def foundry_plan(params: PlanInput) -> str:
             token_budget=params.token_budget,
         )
     else:
+        merged_constraints = dict(params.constraints or {})
+        merged_constraints.setdefault("offline", params.offline)
+        merged_constraints.setdefault("allow_discover", params.allow_discover)
+        merged_constraints.setdefault("allow_create", params.allow_create)
+        merged_constraints.setdefault("token_budget", params.token_budget)
+        if params.allowed_tools:
+            merged_constraints.setdefault("allowed_tools", list(params.allowed_tools))
+        if params.denied_tools:
+            merged_constraints.setdefault("denied_tools", list(params.denied_tools))
         data = await asyncio.to_thread(
             service_resolve,
             db,
@@ -1435,7 +1444,7 @@ async def foundry_plan(params: PlanInput) -> str:
             cfg,
             intent=params.intent,
             project_signals=params.project_signals,
-            constraints=params.constraints,
+            constraints=merged_constraints,
             use_judge=params.use_judge,
         )
     return json.dumps(data, indent=2)
