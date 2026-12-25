@@ -1414,7 +1414,7 @@ async def foundry_plan(params: PlanInput) -> str:
             "token_budget": params.token_budget,
             "max_skills": params.max_skills,
         }
-        data = await asyncio.to_thread(service_plan_v3, db, client, cfg, payload)
+        data = await asyncio.to_thread(service_plan_v3, db, client, cfg, payload, force_enable=True, use_judge=params.use_judge)
     elif mode == "compose":
         data = await asyncio.to_thread(
             service_compose,
@@ -1494,7 +1494,7 @@ async def foundry_get(params: GetInput) -> str:
             "file": params.file,
             "remaining_tokens": params.remaining_tokens,
         }
-        data = await asyncio.to_thread(service_read_v3, db, cfg, payload)
+        data = await asyncio.to_thread(service_read_v3, db, cfg, payload, force_enable=True)
     else:
         legacy_mode: Literal["full", "outline", "section"] = "full" if params.mode == "file" else params.mode
         if params.mode == "file":
@@ -1545,7 +1545,7 @@ async def foundry_report(params: ReportInput) -> str:
             "skill_tokens": params.skill_tokens,
             "latency_ms": params.latency_ms,
         }
-        data = await asyncio.to_thread(service_report_v3, db, cfg, payload)
+        data = await asyncio.to_thread(service_report_v3, db, cfg, payload, force_enable=True)
     else:
         data = await asyncio.to_thread(
             service_report,
@@ -1776,7 +1776,7 @@ async def foundry_evaluate(params: EvaluateInput) -> str:
     Side effects: writes a queued evaluation job to SQLite; never promotes candidates automatically. Replaying the same request_id returns the existing evaluation_id idempotently.
     """
     cfg, db, _ = _runtime()
-    data = await asyncio.to_thread(service_evaluate_v3, db, cfg, params.model_dump())
+    data = await asyncio.to_thread(service_evaluate_v3, db, cfg, params.model_dump(), force_enable=True)
     return json.dumps(data, indent=2)
 
 
@@ -1928,7 +1928,7 @@ async def foundry_stats(params: StatsInput) -> str:
             "cursor": params.cursor,
             "limit": params.limit,
         }
-        data = await asyncio.to_thread(service_metrics_v3, db, cfg, payload)
+        data = await asyncio.to_thread(service_metrics_v3, db, cfg, payload, force_enable=True)
     elif params.view == "status":
         payload = {
             "request_id": params.request_id,
@@ -1938,7 +1938,7 @@ async def foundry_stats(params: StatsInput) -> str:
             "kind": params.kind,
             "ref": params.ref,
         }
-        data = await asyncio.to_thread(service_status_v3, db, cfg, payload)
+        data = await asyncio.to_thread(service_status_v3, db, cfg, payload, force_enable=True)
     else:
         data = await asyncio.to_thread(service_stats, db, cfg)
     return json.dumps(data, indent=2)
