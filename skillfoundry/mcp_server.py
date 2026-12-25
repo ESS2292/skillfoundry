@@ -545,6 +545,9 @@ def service_compose(
     project_signals: Optional[List[str]] = None,
     max_skills: int = 3,
     token_budget: int = 8000,
+    allowed_tools: Optional[List[str]] = None,
+    denied_tools: Optional[List[str]] = None,
+    allowed_restricted: bool = False,
 ) -> Dict[str, Any]:
     res = compose_skills(
         db,
@@ -555,6 +558,9 @@ def service_compose(
         project_signals=project_signals,
         max_skills=max_skills,
         token_budget=token_budget,
+        allowed_tools=allowed_tools,
+        denied_tools=denied_tools,
+        allowed_restricted=allowed_restricted,
     )
     return res.to_dict()
 
@@ -1398,6 +1404,38 @@ async def foundry_plan(params: PlanInput) -> str:
         else:
             mode = "resolve"
 
+    nested = dict(params.constraints or {})
+    merged_constraints = dict(nested)
+    # Strictest policy always wins across top-level and nested constraints
+    merged_constraints["offline"] = bool(params.offline or nested.get("offline", False))
+    merged_constraints["allow_discover"] = bool(params.allow_discover and nested.get("allow_discover", True))
+    merged_constraints["allow_create"] = bool(params.allow_create and nested.get("allow_create", True))
+    nested_budget = nested.get("token_budget")
+    merged_constraints["token_budget"] = (
+        min(int(params.token_budget), int(nested_budget))
+        if nested_budget is not None
+        else int(params.token_budget)
+    )
+    nested_max = nested.get("max_skills")
+    merged_constraints["max_skills"] = (
+        min(int(params.max_skills), int(nested_max))
+        if nested_max is not None
+        else int(params.max_skills)
+    )
+    denied = sorted({str(t).strip().lower() for t in list(nested.get("denied_tools") or []) + list(params.denied_tools or []) if str(t).strip()})
+    if denied:
+        merged_constraints["denied_tools"] = denied
+    has_top_allowed = "allowed_tools" in params.model_fields_set and params.allowed_tools is not None
+    has_nested_allowed = "allowed_tools" in nested and nested.get("allowed_tools") is not None
+    top_allowed = [str(t).strip().lower() for t in (params.allowed_tools or []) if str(t).strip()]
+    nested_allowed = [str(t).strip().lower() for t in (nested.get("allowed_tools") or []) if str(t).strip()]
+    if has_top_allowed and has_nested_allowed and (top_allowed or nested_allowed):
+        merged_constraints["allowed_tools"] = sorted(set(top_allowed) & set(nested_allowed))
+        merged_constraints["allowed_tools_restricted"] = True
+    elif top_allowed or nested_allowed:
+        merged_constraints["allowed_tools"] = sorted(set(top_allowed or nested_allowed))
+        merged_constraints["allowed_tools_restricted"] = True
+
     if mode == "pinned":
         payload = {
             "request_id": params.request_id,
@@ -1406,13 +1444,13 @@ async def foundry_plan(params: PlanInput) -> str:
             "model": params.model,
             "intent": params.intent,
             "requirements": [r.model_dump() for r in (params.structured_requirements or [])],
-            "allowed_tools": params.allowed_tools,
-            "denied_tools": params.denied_tools,
-            "offline": params.offline,
-            "allow_discover": params.allow_discover,
-            "allow_create": params.allow_create,
-            "token_budget": params.token_budget,
-            "max_skills": params.max_skills,
+            "allowed_tools": merged_constraints.get("allowed_tools", []),
+            "denied_tools": merged_constraints.get("denied_tools", []),
+            "offline": merged_constraints["offline"],
+            "allow_discover": merged_constraints["allow_discover"],
+            "allow_create": merged_constraints["allow_create"],
+            "token_budget": merged_constraints["token_budget"],
+            "max_skills": merged_constraints["max_skills"],
         }
         data = await asyncio.to_thread(service_plan_v3, db, client, cfg, payload, force_enable=True, use_judge=params.use_judge)
     elif mode == "compose":
@@ -1424,31 +1462,13 @@ async def foundry_plan(params: PlanInput) -> str:
             intent=params.intent,
             requirements=params.requirements,
             project_signals=params.project_signals,
-            max_skills=params.max_skills,
-            token_budget=params.token_budget,
+            max_skills=merged_constraints["max_skills"],
+            token_budget=merged_constraints["token_budget"],
+            allowed_tools=merged_constraints.get("allowed_tools"),
+            denied_tools=merged_constraints.get("denied_tools"),
+            allowed_restricted=bool(merged_constraints.get("allowed_tools_restricted", False)),
         )
     else:
-        nested = dict(params.constraints or {})
-        merged_constraints = dict(nested)
-        # Strictest policy always wins across top-level and nested constraints
-        merged_constraints["offline"] = bool(params.offline or nested.get("offline", False))
-        merged_constraints["allow_discover"] = bool(params.allow_discover and nested.get("allow_discover", True))
-        merged_constraints["allow_create"] = bool(params.allow_create and nested.get("allow_create", True))
-        nested_budget = nested.get("token_budget")
-        merged_constraints["token_budget"] = (
-            min(int(params.token_budget), int(nested_budget))
-            if nested_budget is not None
-            else int(params.token_budget)
-        )
-        denied = sorted({str(t) for t in list(nested.get("denied_tools") or []) + list(params.denied_tools or []) if t})
-        if denied:
-            merged_constraints["denied_tools"] = denied
-        top_allowed = [str(t) for t in (params.allowed_tools or []) if t]
-        nested_allowed = [str(t) for t in (nested.get("allowed_tools") or []) if t]
-        if top_allowed and nested_allowed:
-            merged_constraints["allowed_tools"] = sorted(set(top_allowed) & set(nested_allowed))
-        elif top_allowed or nested_allowed:
-            merged_constraints["allowed_tools"] = sorted(set(top_allowed or nested_allowed))
         data = await asyncio.to_thread(
             service_resolve,
             db,

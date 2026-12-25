@@ -343,9 +343,14 @@ def _append_receipt_once(adopted_path: Path, receipt: Dict[str, Any], dedupe_sha
             raise RuntimeError(
                 f"Refusing to overwrite corrupt receipt file {adopted_path}: invalid JSON ({exc})"
             ) from exc
-        if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
+        if not isinstance(parsed, list) or not all(
+            isinstance(r, dict)
+            and bool(r.get("skill_name"))
+            and bool(r.get(dedupe_sha_key) or r.get("sha256") or r.get("package_sha256") or r.get("run_id"))
+            for r in parsed
+        ):
             raise RuntimeError(
-                f"Refusing to overwrite invalid receipt file {adopted_path}: expected a JSON list of objects."
+                f"Refusing to overwrite invalid receipt file {adopted_path}: expected a JSON list of valid receipt objects."
             )
         receipts = parsed
     sname = receipt.get("skill_name")
@@ -829,9 +834,13 @@ def promote_staged_package(
     if expected_pkg_sha and actual_pkg_sha != expected_pkg_sha:
         raise RuntimeError(f"Package SHA-256 mismatch for '{safe_name}'; aborting promotion.")
 
-    # Enforce recorded validation evidence & structural/portability gate before touching Vault (F08)
+    # Enforce recorded validation evidence & structural/portability gate before touching Vault (F08 / 1A)
     recorded_val = db.get_latest_validation_for_sha(safe_name, actual_pkg_sha)
-    if recorded_val is not None and int(recorded_val.get("passed", 0)) == 0:
+    if recorded_val is None or int(recorded_val.get("passed", 0)) != 1:
+        if recorded_val is None:
+            raise RuntimeError(
+                f"Cannot adopt '{safe_name}': missing passing validation evidence for package {actual_pkg_sha[:12]}."
+            )
         val_issues = "; ".join((recorded_val.get("details") or {}).get("issues") or ["failed package validation"])
         raise RuntimeError(
             f"Cannot adopt '{safe_name}': recorded validation evidence for package {actual_pkg_sha[:12]} failed ({val_issues})."

@@ -61,6 +61,23 @@ def test_concurrent_duplicate_acquisition_allows_only_one_promotion(
     )
     (fixture / "LICENSE").write_text("MIT License\nPermission is hereby granted", encoding="utf-8")
 
+    staged = acquire_candidate(
+        db, tmp_foundry, "cand-conc-seed", local_dir=fixture, promote=False, ollama_client=fake
+    )
+    db.record_validation_evidence(
+        target_name="concurrent-safe-skill",
+        target_type="acquired_package",
+        package_sha256=staged.package_sha256,
+        passed=True,
+        schema_ok=True,
+        security_ok=True,
+        portability_ok=True,
+        redundancy_ok=True,
+        baseline_score=0.0,
+        candidate_score=1.0,
+        details={"source": "test_concurrency"},
+    )
+
     def _worker(idx: int) -> str:
         try:
             res = acquire_candidate(

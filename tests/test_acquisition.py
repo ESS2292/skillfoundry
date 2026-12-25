@@ -63,7 +63,25 @@ def test_benign_fixture_stages_promotes_commits_records_provenance_and_recalls_l
     assert staged.promoted is False
     assert not (tmp_foundry.vault_path / "graphql-schema-linter").exists()
 
-    # 2. Promote through unified adopt_staged_skill pipeline
+    # 2. Promoting without passing validation evidence fails closed
+    with pytest.raises(RuntimeError, match="missing passing validation evidence"):
+        adopt_staged_skill(db, tmp_foundry, skill_name="graphql-schema-linter", run_id=staged.run_id, ollama_client=fake)
+    assert not (tmp_foundry.vault_path / "graphql-schema-linter").exists()
+
+    # Record passing validation evidence for exact staged package digest, then promote
+    db.record_validation_evidence(
+        target_name="graphql-schema-linter",
+        target_type="acquired_package",
+        package_sha256=staged.package_sha256,
+        passed=True,
+        schema_ok=True,
+        security_ok=True,
+        portability_ok=True,
+        redundancy_ok=True,
+        baseline_score=0.0,
+        candidate_score=1.0,
+        details={"source": "test_acquisition"},
+    )
     adopted = adopt_staged_skill(db, tmp_foundry, skill_name="graphql-schema-linter", run_id=staged.run_id, ollama_client=fake)
     assert adopted["adopted"] is True
     assert adopted["vault_commit"] is not None
@@ -159,12 +177,32 @@ def test_bundled_script_or_unknown_license_held_for_explicit_review(tmp_foundry:
     assert held.promoted is False
     assert not (tmp_foundry.vault_path / "safe-script-skill").exists()
 
-    # With explicit human allow_review_override=True, it promotes cleanly
-    promoted = acquire_candidate(
+    # Without matching passing validation evidence, even allow_review_override=True stays held in staging
+    unvalidated = acquire_candidate(
         db, tmp_foundry, "cand-scripted-ok", raw_entries=scripted_entries, promote=True, allow_review_override=True, ollama_client=fake
     )
-    assert promoted.status == "ACQUIRED"
-    assert promoted.promoted is True
+    assert unvalidated.status == "PENDING_REVIEW"
+    assert unvalidated.promoted is False
+    assert not (tmp_foundry.vault_path / "safe-script-skill").exists()
+
+    # With passing validation evidence for exact package digest, explicit adoption promotes cleanly
+    db.record_validation_evidence(
+        target_name="safe-script-skill",
+        target_type="acquired_package",
+        package_sha256=unvalidated.package_sha256,
+        passed=True,
+        schema_ok=True,
+        security_ok=True,
+        portability_ok=True,
+        redundancy_ok=True,
+        baseline_score=0.0,
+        candidate_score=1.0,
+        details={"source": "test_acquisition"},
+    )
+    promoted = adopt_staged_skill(
+        db, tmp_foundry, skill_name="safe-script-skill", run_id=unvalidated.run_id, ollama_client=fake
+    )
+    assert promoted["adopted"] is True
     assert (tmp_foundry.vault_path / "safe-script-skill" / "scripts" / "format.py").exists()
 
 

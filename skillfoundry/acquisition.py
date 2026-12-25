@@ -700,6 +700,28 @@ def acquire_candidate(
             findings=insp.findings,
         )
 
+    recorded_val = db.get_latest_validation_for_sha(insp.skill_name, insp.package_sha256)
+    if recorded_val is None or int(recorded_val.get("passed", 0)) != 1:
+        val_reason = (
+            "Held in staging: missing passing validation evidence for exact package digest."
+            if recorded_val is None
+            else "Held in staging: recorded validation evidence for exact package digest did not pass."
+        )
+        return AcquisitionResult(
+            status="PENDING_REVIEW",
+            candidate_id=insp.candidate_id,
+            skill_name=insp.skill_name,
+            verdict=insp.verdict,
+            risk_level=insp.risk_level,
+            package_sha256=insp.package_sha256,
+            license_detected=insp.license_detected,
+            staging_dir=str(stage_dir),
+            run_id=run_id,
+            promoted=False,
+            reasons=insp.reasons + [val_reason],
+            findings=insp.findings,
+        )
+
     promo = promote_staged_package(
         db,
         cfg,

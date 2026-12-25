@@ -262,3 +262,144 @@ def test_blocker_e_pinned_mcp_works_on_fresh_defaults(tmp_foundry: FoundryConfig
     )
     assert rep2["ok"] is True
     assert rep2["data"]["result_id"] == rep1["data"]["result_id"]
+
+
+def test_blocker_1a_acquire_promote_without_validation_is_blocked(tmp_foundry: FoundryConfig, tmp_path: Path) -> None:
+    """acquire_candidate(..., promote=True) must never install into live Vault without passing validation for the exact package SHA."""
+    db = FoundryDB(tmp_foundry.db_file)
+    vault = tmp_foundry.vault_path
+    vault.mkdir(parents=True, exist_ok=True)
+    ensure_vault_git_repo(vault)
+    tmp_foundry.skill_roots = [str(vault)]
+
+    fixture = tmp_path / "benign_unvalidated"
+    fixture.mkdir()
+    (fixture / "SKILL.md").write_text(
+        "---\n"
+        "name: benign-unvalidated\n"
+        "description: Format plain text notes cleanly.\n"
+        "---\n"
+        "# Benign Unvalidated\nTrim trailing spaces.\n",
+        encoding="utf-8",
+    )
+    (fixture / "LICENSE").write_text("MIT License\nPermission is hereby granted.", encoding="utf-8")
+
+    # Stage first so we can verify no live file exists, then attempt unvalidated direct promote
+    res = acquire_candidate(
+        db,
+        tmp_foundry,
+        "cand-unval-1",
+        local_dir=fixture,
+        promote=True,
+        ollama_client=FakeOllamaClient(),
+    )
+    assert db.get_latest_validation_for_sha("benign-unvalidated", res.package_sha256) is None
+    assert not (vault / "benign-unvalidated").exists(), (
+        f"Unvalidated candidate was installed into live vault! status={res.status}, promoted={res.promoted}"
+    )
+    assert res.promoted is False
+
+
+def test_blocker_1b_denied_tools_block_selection_resolve_and_pinned(tmp_foundry: FoundryConfig, monkeypatch) -> None:
+    """Denied tools must prevent selecting csv-shell across BOTH resolve and pinned modes, including nested constraints."""
+    from skillfoundry.indexer import reindex_all
+    from skillfoundry.v3.graph_enricher import enrich_catalog_graph
+    from skillfoundry.v3.store import V3Store
+
+    db = FoundryDB(tmp_foundry.db_file)
+    client = FakeOllamaClient()
+    vault = tmp_foundry.vault_path
+    vault.mkdir(parents=True, exist_ok=True)
+    ensure_vault_git_repo(vault)
+    write_skill(
+        vault,
+        "csv-shell",
+        "---\n"
+        "name: csv-shell\n"
+        "description: Normalize CSV headers with shell scripts and awk.\n"
+        "required_tools:\n"
+        "  - shell\n"
+        "---\n"
+        "# CSV Shell\nNormalize CSV headers using shell scripts.\n",
+    )
+    tmp_foundry.skill_roots = [str(vault)]
+    reindex_all(db, client, tmp_foundry, force=True)
+    store = V3Store(tmp_foundry.db_file)
+    enrich_catalog_graph(db, store, tmp_foundry)
+    monkeypatch.setattr("skillfoundry.mcp_server._runtime", lambda: (tmp_foundry, db, client))
+
+    intent = "Normalize CSV headers with shell scripts"
+
+    # Unrestricted resolve control MUST select csv-shell
+    ctrl_resolve = json.loads(
+        asyncio.run(
+            foundry_plan(
+                PlanInput(
+                    mode="resolve",
+                    intent=intent,
+                    offline=True,
+                    allow_discover=False,
+                    allow_create=False,
+                    use_judge=False,
+                    constraints={"min_local_confidence": 0.0},
+                )
+            )
+        )
+    )
+    assert "csv-shell" in (ctrl_resolve.get("skill_ids") or []), f"Control resolve did not select csv-shell: {ctrl_resolve}"
+
+    # Denied resolve MUST NOT select csv-shell
+    denied_resolve = json.loads(
+        asyncio.run(
+            foundry_plan(
+                PlanInput(
+                    mode="resolve",
+                    intent=intent,
+                    offline=True,
+                    allow_discover=False,
+                    allow_create=False,
+                    use_judge=False,
+                    denied_tools=["shell"],
+                    constraints={"min_local_confidence": 0.0},
+                )
+            )
+        )
+    )
+    assert "csv-shell" not in (denied_resolve.get("skill_ids") or []), (
+        f"Resolve mode ignored denied_tools=['shell'] and selected csv-shell: {denied_resolve}"
+    )
+
+    # Pinned mode with nested denied_tools MUST NOT select csv-shell
+    denied_pinned_nested = json.loads(
+        asyncio.run(
+            foundry_plan(
+                PlanInput(
+                    mode="pinned",
+                    request_id="req-pin-nested-deny-1",
+                    workspace="ws-test",
+                    harness="antigravity",
+                    model="test-model",
+                    intent=intent,
+                    offline=True,
+                    allow_discover=False,
+                    allow_create=False,
+                    use_judge=False,
+                    constraints={"denied_tools": ["shell"]},
+                )
+            )
+        )
+    )
+    picked_pinned = [p["skill"] for p in ((denied_pinned_nested.get("data") or {}).get("plan") or [])]
+    assert "csv-shell" not in picked_pinned, (
+        f"Pinned mode ignored nested denied_tools=['shell'] and selected csv-shell: {denied_pinned_nested}"
+    )
+
+
+def test_receipt_empty_object_entry_is_rejected_and_preserved(tmp_path: Path) -> None:
+    """A receipt list containing an empty object [{}] must fail validation and preserve exact bytes."""
+    bad_bytes = b"[{}]\n"
+    p = tmp_path / "adopted.json"
+    p.write_bytes(bad_bytes)
+    with pytest.raises(RuntimeError, match="corrupt|invalid|receipt"):
+        _append_receipt_once(p, {"skill_name": "demo", "package_sha256": "abc"}, "package_sha256")
+    assert p.read_bytes() == bad_bytes

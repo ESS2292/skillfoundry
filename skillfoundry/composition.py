@@ -71,6 +71,64 @@ def _skill_covers_req(skill: Dict[str, Any], req: str) -> bool:
     return (overlap / len(rtoks)) >= 0.60 or (len(rtoks) >= 4 and overlap >= 3)
 
 
+def _skill_required_tools(row: Dict[str, Any]) -> set[str]:
+    """Extract declared required_tools from a skill's frontmatter (lowercased)."""
+    from pathlib import Path
+
+    raw_tools = row.get("required_tools")
+    if isinstance(raw_tools, (list, tuple, set)):
+        return {str(t).strip().lower() for t in raw_tools if str(t).strip()}
+    cpath = row.get("canonical_path")
+    if not cpath or not Path(str(cpath)).is_file():
+        return set()
+    try:
+        text = Path(str(cpath)).read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    except Exception:
+        return set()
+    if not text.startswith("---"):
+        return set()
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return set()
+    try:
+        import yaml
+
+        meta = yaml.safe_load(parts[1]) or {}
+    except Exception:
+        return set()
+    if not isinstance(meta, dict):
+        return set()
+    rt = meta.get("required_tools")
+    if isinstance(rt, str):
+        return {rt.strip().lower()} if rt.strip() else set()
+    if isinstance(rt, (list, tuple, set)):
+        return {str(t).strip().lower() for t in rt if str(t).strip()}
+    return set()
+
+
+def skill_allowed_by_tools(
+    row: Dict[str, Any],
+    *,
+    allowed_tools: Sequence[str] = (),
+    denied_tools: Sequence[str] = (),
+    allowed_restricted: bool = False,
+) -> tuple[bool, str]:
+    """Check whether a skill's required_tools satisfy explicit denied/allowed tool constraints."""
+    req = _skill_required_tools(row)
+    if not req:
+        return True, ""
+    denied = {str(t).strip().lower() for t in denied_tools if str(t).strip()}
+    blocked = sorted(req & denied)
+    if blocked:
+        return False, f"requires denied tool(s): {', '.join(blocked)}"
+    allowed = {str(t).strip().lower() for t in allowed_tools if str(t).strip()}
+    if allowed_restricted or allowed:
+        disallowed = sorted(req - allowed)
+        if disallowed:
+            return False, f"requires tool(s) outside allowed_tools: {', '.join(disallowed)}"
+    return True, ""
+
+
 def compose_skills(
     db: FoundryDB,
     client: Any,
@@ -82,6 +140,9 @@ def compose_skills(
     max_skills: int = 3,
     token_budget: int = 8000,
     conflict_cosine_threshold: float = 0.88,
+    allowed_tools: Optional[Sequence[str]] = None,
+    denied_tools: Optional[Sequence[str]] = None,
+    allowed_restricted: bool = False,
 ) -> CompositionResult:
     """Propose a small, conflict-free, dependency-ordered set of skills covering explicit requirements."""
     reqs = [r.strip() for r in (requirements or []) if r and r.strip()]
@@ -90,12 +151,21 @@ def compose_skills(
         parts = [p.strip() for p in re.split(r"\b(?:and then|then|plus|and also|;)\b|,", intent) if len(p.strip()) >= 8]
         reqs = parts[:4] if len(parts) > 1 else [intent]
 
-    all_skills = {s["name"]: s for s in db.list_all_skills(include_embeddings=True)}
+    all_skills = {
+        s["name"]: s
+        for s in db.list_all_skills(include_embeddings=True)
+        if skill_allowed_by_tools(
+            s,
+            allowed_tools=allowed_tools or (),
+            denied_tools=denied_tools or (),
+            allowed_restricted=allowed_restricted,
+        )[0]
+    }
     if not all_skills:
         return CompositionResult(
             status="INSUFFICIENT",
             missing_requirements=reqs,
-            reason="Vault index is empty.",
+            reason="Vault index has no permitted skills matching tool constraints.",
         )
 
     # Gather candidate pool across overall intent + each individual requirement

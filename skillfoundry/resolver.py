@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from skillfoundry.acquisition import acquire_candidate
 from skillfoundry.adapters.base import DiscoveryAdapter
-from skillfoundry.composition import compose_skills
+from skillfoundry.composition import compose_skills, skill_allowed_by_tools
 from skillfoundry.config import FoundryConfig
 from skillfoundry.creator import create_skill
 from skillfoundry.db import FoundryDB
@@ -60,8 +60,9 @@ def _analyze_intent(intent: str, constraints: Dict[str, Any]) -> Dict[str, Any]:
         "allow_review_override": bool(constraints.get("allow_review_override", False)),
         "token_budget": int(constraints.get("token_budget", 8000)),
         "min_local_confidence": float(constraints.get("min_local_confidence", 0.58)),
-        "allowed_tools": [str(t) for t in (constraints.get("allowed_tools") or []) if t],
-        "denied_tools": [str(t) for t in (constraints.get("denied_tools") or []) if t],
+        "allowed_tools": [str(t).strip().lower() for t in (constraints.get("allowed_tools") or []) if str(t).strip()],
+        "denied_tools": [str(t).strip().lower() for t in (constraints.get("denied_tools") or []) if str(t).strip()],
+        "allowed_restricted": bool(constraints.get("allowed_tools_restricted", False)),
     }
 
 
@@ -180,6 +181,7 @@ def resolve_task(
 
     reqs = analysis["requirements"]
     budget_note = ""
+    blocked_decisions: List[Dict[str, Any]] = []
     explicit_judge_rejection = bool(judged and suggested_skill is None)
 
     if local_candidates and not reqs and not explicit_judge_rejection:
@@ -194,6 +196,17 @@ def resolve_task(
             if conf < analysis["min_local_confidence"]:
                 continue
             row = db.get_skill(cand["name"]) or {}
+            tool_ok, tool_reason = skill_allowed_by_tools(
+                row,
+                allowed_tools=analysis["allowed_tools"],
+                denied_tools=analysis["denied_tools"],
+                allowed_restricted=analysis["allowed_restricted"],
+            )
+            if not tool_ok:
+                blocked_decisions.append(
+                    {"skill": cand["name"], "verdict": "DENIED_TOOL", "reason": tool_reason}
+                )
+                continue
             fits_budget, eff_cost = _skill_fits_budget(row, analysis["token_budget"])
             if not fits_budget:
                 budget_note = (
@@ -230,6 +243,9 @@ def resolve_task(
             requirements=reqs,
             project_signals=signals,
             token_budget=analysis["token_budget"],
+            allowed_tools=analysis["allowed_tools"],
+            denied_tools=analysis["denied_tools"],
+            allowed_restricted=analysis["allowed_restricted"],
         )
         comp_missing = list(comp.missing_requirements)
         comp_coverage = float(comp.coverage_ratio)
@@ -251,7 +267,6 @@ def resolve_task(
 
     # Step 4 & 5: Discover + Acquire (only if allowed and not blocked by offline constraints)
     discovery_note = ""
-    blocked_decisions: List[Dict[str, Any]] = []
     if analysis["allow_discover"]:
         dres = discover_skills(
             db,

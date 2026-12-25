@@ -165,8 +165,9 @@ def test_resolve_discovered_and_blocked_and_created_offline_paths(
         adapters={"mock_ext": FixtureAdapter("mock_ext", [cand])},
         local_fixture_dir=benign_dir,
     )
-    assert res_acq.status == "ACQUIRED"
+    assert res_acq.status == "PENDING_REVIEW"
     assert res_acq.skill_ids == ["astro-mdx-builder"]
+    assert not (tmp_foundry.vault_path / "astro-mdx-builder").exists()
 
     # 2. Malicious external fixture -> BLOCKED
     evil_dir = tmp_path / "ext_evil"
