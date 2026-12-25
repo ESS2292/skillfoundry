@@ -335,14 +335,15 @@ def verify_human_approval_token(
     target_sha: str,
     approval_token: Optional[str] = None,
 ) -> None:
-    """When SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=1, require an HMAC-SHA256 token bound to (op, skill, target_sha).
+    """Require an HMAC-SHA256 token bound to (op, skill, target_sha) by default (fail-closed).
 
     The signing key comes from SKILLFOUNDRY_APPROVAL_SECRET (out-of-band from agent tool arguments).
+    Set SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=0 only to explicitly opt out in controlled local setups.
     """
     import hmac
 
-    req = os.environ.get("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "").strip().lower()
-    if req not in ("1", "true", "yes"):
+    req = os.environ.get("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "1").strip().lower()
+    if req in ("0", "false", "no"):
         return
     secret = os.environ.get("SKILLFOUNDRY_APPROVAL_SECRET", "")
     if not secret:

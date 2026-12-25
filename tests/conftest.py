@@ -101,6 +101,15 @@ def write_skill(root: Path, folder_name: str, content: str, extra_files: Dict[st
     return skill_md
 
 
+@pytest.fixture(autouse=True)
+def _legacy_unit_test_approval_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow legacy unit tests predating default-on HMAC approval tokens to exercise unrelated logic.
+
+    Tests in test_rev5_recovery_and_evidence.py explicitly delete/enable this env var to verify default-on behavior.
+    """
+    monkeypatch.setenv("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "0")
+
+
 @pytest.fixture
 def tmp_foundry(tmp_path: Path) -> FoundryConfig:
     """Isolated SkillFoundry config backed by a temp directory."""

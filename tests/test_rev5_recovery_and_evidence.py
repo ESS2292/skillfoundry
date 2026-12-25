@@ -218,3 +218,33 @@ def test_human_approval_token_gate_covers_rollback_and_purge(
         approval_token=good_purge_tok,
     )
     assert "demo-rb" in (res.get("deleted") or res.get("purged") or [d["skill"] for d in res.get("results", [])]) or not (vault / "demo-rb").exists()
+
+
+def test_default_on_approval_gate_blocks_without_env_var(
+    tmp_foundry: FoundryConfig,
+    monkeypatch,
+) -> None:
+    """With SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN completely unset, live writes must fail closed by default."""
+    import pytest
+    from skillfoundry.indexer import reindex_all
+    from skillfoundry.promoter import purge_garbage_skills, rollback_skill
+    from tests.conftest import FakeOllamaClient, write_skill
+
+    monkeypatch.delenv("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", raising=False)
+    monkeypatch.delenv("SKILLFOUNDRY_APPROVAL_SECRET", raising=False)
+
+    db = FoundryDB(tmp_foundry.db_file)
+    vault = tmp_foundry.vault_path
+    vault.mkdir(parents=True, exist_ok=True)
+    ensure_vault_git_repo(vault)
+    write_skill(vault, "default-on-skill", "---\nname: default-on-skill\ndescription: Default-on gate check.\n---\n# Check\n")
+    tmp_foundry.skill_roots = [str(vault)]
+    fake = FakeOllamaClient()
+    reindex_all(db, fake, tmp_foundry, force=True)
+
+    with pytest.raises(PermissionError, match="SKILLFOUNDRY_APPROVAL_SECRET"):
+        rollback_skill(db, tmp_foundry, skill_name="default-on-skill", target_version=1, confirm=True, ollama_client=fake)
+
+    with pytest.raises(PermissionError, match="SKILLFOUNDRY_APPROVAL_SECRET"):
+        purge_garbage_skills(db, tmp_foundry, skill_names=["default-on-skill"], dry_run=False, force_protected=True, ollama_client=fake)
+    assert (vault / "default-on-skill" / "SKILL.md").exists()
