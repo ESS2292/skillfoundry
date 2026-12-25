@@ -97,3 +97,76 @@ def test_validation_sets_scripts_unrun_and_review_pending_flags(
     rep_plain = validate_skill_package(db, tmp_foundry, pkg_plain, target_type="package", run_behavioral=False)
     assert rep_plain.scripts_unrun is False
     assert rep_plain.review_pending is False
+
+
+def test_human_approval_token_gate_blocks_missing_and_mismatched_tokens(
+    tmp_foundry: FoundryConfig,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """When SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=1, promotion requires an exact HMAC-SHA256 token bound to (op, skill, sha)."""
+    import hashlib
+    import hmac
+    import pytest
+    from skillfoundry.acquisition import acquire_candidate
+    from skillfoundry.promoter import adopt_staged_skill
+    from tests.conftest import FakeOllamaClient
+
+    db = FoundryDB(tmp_foundry.db_file)
+    vault = tmp_foundry.vault_path
+    vault.mkdir(parents=True, exist_ok=True)
+    ensure_vault_git_repo(vault)
+    tmp_foundry.skill_roots = [str(vault)]
+    fake = FakeOllamaClient()
+
+    pkg = tmp_path / "hmac_pkg"
+    pkg.mkdir()
+    (pkg / "SKILL.md").write_text(
+        "---\nname: hmac-gated-skill\ndescription: Safely test out-of-band approval token.\n---\n# HMAC Gated\n",
+        encoding="utf-8",
+    )
+    (pkg / "LICENSE").write_text("MIT License\nPermission is hereby granted.", encoding="utf-8")
+
+    staged = acquire_candidate(db, tmp_foundry, "cand-hmac-1", local_dir=pkg, promote=False, ollama_client=fake)
+    db.record_validation_evidence(
+        target_name="hmac-gated-skill",
+        target_type="acquired_package",
+        package_sha256=staged.package_sha256,
+        passed=True,
+        schema_ok=True,
+        security_ok=True,
+        portability_ok=True,
+        redundancy_ok=True,
+        baseline_score=0.0,
+        candidate_score=1.0,
+        details={"source": "test_hmac"},
+    )
+
+    secret = "test-owner-out-of-band-secret"
+    monkeypatch.setenv("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "1")
+    monkeypatch.setenv("SKILLFOUNDRY_APPROVAL_SECRET", secret)
+
+    # Missing token -> blocked
+    with pytest.raises(PermissionError, match="missing out-of-band"):
+        adopt_staged_skill(db, tmp_foundry, skill_name="hmac-gated-skill", run_id=staged.run_id, ollama_client=fake)
+    assert not (vault / "hmac-gated-skill").exists()
+
+    # Wrong-op token -> blocked
+    wrong_op_tok = hmac.new(
+        secret.encode("utf-8"), f"adopt:hmac-gated-skill:{staged.package_sha256}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    with pytest.raises(PermissionError, match="does not match"):
+        adopt_staged_skill(
+            db, tmp_foundry, skill_name="hmac-gated-skill", run_id=staged.run_id, ollama_client=fake, approval_token=wrong_op_tok
+        )
+    assert not (vault / "hmac-gated-skill").exists()
+
+    # Exact matching token -> succeeds once
+    good_tok = hmac.new(
+        secret.encode("utf-8"), f"promote:hmac-gated-skill:{staged.package_sha256}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    res = adopt_staged_skill(
+        db, tmp_foundry, skill_name="hmac-gated-skill", run_id=staged.run_id, ollama_client=fake, approval_token=good_tok
+    )
+    assert res["adopted"] is True
+    assert (vault / "hmac-gated-skill" / "SKILL.md").exists()

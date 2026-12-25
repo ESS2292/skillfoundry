@@ -328,6 +328,40 @@ def recover_pending_operations(db: FoundryDB, cfg: FoundryConfig) -> List[Dict[s
     return recovered
 
 
+def verify_human_approval_token(
+    *,
+    op: str,
+    skill_name: str,
+    target_sha: str,
+    approval_token: Optional[str] = None,
+) -> None:
+    """When SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=1, require an HMAC-SHA256 token bound to (op, skill, target_sha).
+
+    The signing key comes from SKILLFOUNDRY_APPROVAL_SECRET (out-of-band from agent tool arguments).
+    """
+    import hmac
+
+    req = os.environ.get("SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN", "").strip().lower()
+    if req not in ("1", "true", "yes"):
+        return
+    secret = os.environ.get("SKILLFOUNDRY_APPROVAL_SECRET", "")
+    if not secret:
+        raise PermissionError(
+            "Human approval token required (SKILLFOUNDRY_REQUIRE_APPROVAL_TOKEN=1), "
+            "but SKILLFOUNDRY_APPROVAL_SECRET is not configured."
+        )
+    if not approval_token:
+        raise PermissionError(
+            f"Refusing live {op} for '{skill_name}': missing out-of-band human approval token."
+        )
+    msg = f"{op}:{skill_name}:{str(target_sha).lower()}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, str(approval_token).strip().lower()):
+        raise PermissionError(
+            f"Refusing live {op} for '{skill_name}': human approval token does not match (op, skill, digest)."
+        )
+
+
 def _restore_checkpoint_scoped(vault: Path, skill_name: str, checkpoint_oid: Optional[str]) -> None:
     """Operation-scoped recovery: soft-reset HEAD and restore only target skill path.
 
@@ -603,6 +637,7 @@ def adopt_staged_skill(
     skill_name: str,
     run_id: Optional[str] = None,
     ollama_client: Optional[Any] = None,
+    approval_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """SHA-256 verified journaled adoption -> backup -> atomic replace -> reindex -> git commit -> receipt."""
     recover_pending_operations(db, cfg)
@@ -634,10 +669,17 @@ def adopt_staged_skill(
             staging_dir=stage_dir,
             skill_name=skill_name,
             ollama_client=ollama_client,
+            approval_token=approval_token,
         )
 
     prop_path = stage_dir / target_row["proposed_file"]
     live_path = Path(target_row["live_skill_path"])
+    verify_human_approval_token(
+        op="adopt",
+        skill_name=skill_name,
+        target_sha=str(target_row.get("sha256") or ""),
+        approval_token=approval_token,
+    )
 
     if not prop_path.exists():
         raise FileNotFoundError(f"Staged proposal file missing: {prop_path}")
@@ -802,6 +844,7 @@ def promote_staged_package(
     skill_name: str,
     allow_overwrite: bool = False,
     ollama_client: Optional[Any] = None,
+    approval_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Transactionally verify per-file SHA-256 pins + validation evidence, install package into Vault, git commit, record provenance, and reindex."""
     recover_pending_operations(db, cfg)
@@ -860,6 +903,13 @@ def promote_staged_package(
     structural_issues = _verify_package_structural_integrity(pkg_src, cfg)
     if structural_issues:
         raise RuntimeError(f"Package validation failed for '{safe_name}': {'; '.join(structural_issues)}")
+
+    verify_human_approval_token(
+        op="promote",
+        skill_name=safe_name,
+        target_sha=actual_pkg_sha,
+        approval_token=approval_token,
+    )
 
     with _vault_write_lock(cfg):
         vault = cfg.vault_path
